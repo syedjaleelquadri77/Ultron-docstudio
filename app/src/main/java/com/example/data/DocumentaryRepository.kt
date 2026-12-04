@@ -171,6 +171,81 @@ class DocumentaryRepository(
         }
     }
 
+    suspend fun replaceProjectScenes(docId: String, scenes: List<DocumentaryScene>): Result<List<String>> {
+        var basePath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documentaries/$docId/scenes"
+        return try {
+            val uid = requireUserId()
+            require(docId.isNotBlank()) { "Documentary ID cannot be blank" }
+            val col = scenesCollection(uid, docId)
+            basePath = col.path
+
+            val existingSnaps = col.get().await()
+            val batch = db.batch()
+            existingSnaps.documents.forEach { batch.delete(it.reference) }
+
+            val createdIds = mutableListOf<String>()
+            val stamp = System.currentTimeMillis().toString().takeLast(6)
+            scenes.take(60).forEachIndexed { idx, scene ->
+                val ref = col.document("frame_${idx}_$stamp")
+                createdIds.add(ref.id)
+                batch.set(ref, buildScenePayload(uid, docId, idx, scene))
+            }
+            batch.commit().await()
+            Result.success(createdIds)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, basePath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteScene(docId: String, sceneId: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documentaries/$docId/scenes/$sceneId"
+        return try {
+            val uid = requireUserId()
+            require(docId.isNotBlank() && sceneId.isNotBlank()) { "IDs cannot be blank" }
+            val ref = scenesCollection(uid, docId).document(sceneId)
+            docPath = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun reorderScenes(docId: String, orderedScenes: List<DocumentaryScene>): Result<Unit> {
+        var basePath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documentaries/$docId/scenes"
+        return try {
+            val uid = requireUserId()
+            require(docId.isNotBlank()) { "Documentary ID cannot be blank" }
+            val col = scenesCollection(uid, docId)
+            basePath = col.path
+            val batch = db.batch()
+            orderedScenes.forEachIndexed { newIdx, scene ->
+                if (scene.id.isNotBlank()) {
+                    batch.update(
+                        col.document(scene.id),
+                        mapOf(
+                            "orderIndex" to newIdx.coerceIn(0, 100),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, basePath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun saveScenesBatch(docId: String, scenes: List<DocumentaryScene>): Result<List<String>> {
         var basePath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documentaries/$docId/scenes"
         return try {

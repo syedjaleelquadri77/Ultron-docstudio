@@ -59,12 +59,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.media.DocumentaryExportEngine
+import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
 import com.example.model.NarrationPreset
 import com.example.model.SoundscapePreset
+import com.example.model.TransitionMode
 import com.example.viewmodel.ExportUiState
+import com.example.viewmodel.StoryboardCreatorUiState
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -72,6 +75,7 @@ import java.io.File
 fun DocumentaryWorkspaceScreen(
     project: DocumentaryProject?,
     scenes: List<DocumentaryScene>,
+    storyboardCreatorState: StoryboardCreatorUiState,
     busySceneIds: Set<String>,
     sceneErrors: Map<String, String>,
     qcRunning: Boolean,
@@ -79,6 +83,13 @@ fun DocumentaryWorkspaceScreen(
     onBack: () -> Unit,
     onUpdateSettings: (ColorGradePreset?, SoundscapePreset?, NarrationPreset?) -> Unit,
     onExportDocumentary: () -> Unit,
+    onBuildStoryboardFromScript: (String, Int, TransitionMode?, Boolean) -> Unit,
+    onGenerateMissingFrames: () -> Unit,
+    onCancelStoryboardCreator: () -> Unit,
+    onDismissStoryboardError: () -> Unit,
+    onUpdateTransitionAndMotion: (DocumentaryScene, TransitionMode, CameraMotion) -> Unit,
+    onMoveScene: (Int, Int) -> Unit,
+    onDeleteScene: (DocumentaryScene) -> Unit,
     onRegenerateVisual: (DocumentaryScene) -> Unit,
     onReviseWithAi: (DocumentaryScene, String, Boolean) -> Unit,
     onSaveManualEdit: (DocumentaryScene, String, String, String, String, String, Boolean) -> Unit,
@@ -169,9 +180,18 @@ fun DocumentaryWorkspaceScreen(
                             onExportDocumentary = onExportDocumentary
                         )
                         1 -> StoryboardTabContent(
+                            project = project,
                             scenes = scenes,
+                            storyboardCreatorState = storyboardCreatorState,
                             busySceneIds = busySceneIds,
                             sceneErrors = sceneErrors,
+                            onBuildStoryboardFromScript = onBuildStoryboardFromScript,
+                            onGenerateMissingFrames = onGenerateMissingFrames,
+                            onCancelStoryboardCreator = onCancelStoryboardCreator,
+                            onDismissStoryboardError = onDismissStoryboardError,
+                            onUpdateTransitionAndMotion = onUpdateTransitionAndMotion,
+                            onMoveScene = onMoveScene,
+                            onDeleteScene = onDeleteScene,
                             onRegenerateVisual = onRegenerateVisual,
                             onReviseWithAi = onReviseWithAi,
                             onSaveManualEdit = onSaveManualEdit

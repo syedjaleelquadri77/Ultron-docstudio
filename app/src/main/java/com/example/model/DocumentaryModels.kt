@@ -446,6 +446,38 @@ data class DocumentaryProject(
     fun parsedQcChecks(): List<QualityCheckItem> = qcChecks.map { QualityCheckItem.fromMap(it) }
 }
 
+enum class TransitionMode(val displayName: String) {
+    CROSSFADE("Smooth Crossfade"),
+    DIP_TO_BLACK("Dip to Black"),
+    KEN_BURNS_PUSH("Cinematic Push Glide"),
+    MAP_WIPE("Directional Map Wipe"),
+    IRIS_DISSOLVE("Soft Dissolve");
+
+    companion object {
+        fun fromRaw(raw: String): TransitionMode {
+            val token = raw.substringBefore("|").trim().uppercase()
+            return entries.firstOrNull { it.name == token } ?: CROSSFADE
+        }
+    }
+}
+
+enum class CameraMotion(val displayName: String) {
+    ZOOM_IN("Slow Zoom In"),
+    ZOOM_OUT("Slow Pull Back"),
+    PAN_LEFT("Pan Left"),
+    PAN_RIGHT("Pan Right"),
+    DRIFT_UP("Tilt / Drift Up"),
+    STATIC_FOCUS("Gentle Breathing Focus");
+
+    companion object {
+        fun fromRaw(raw: String, fallbackIndex: Int = 0): CameraMotion {
+            val token = if ("|" in raw) raw.substringAfter("|").trim().uppercase() else raw.trim().uppercase()
+            return entries.firstOrNull { it.name == token }
+                ?: entries[fallbackIndex.coerceAtLeast(0) % entries.size]
+        }
+    }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class DocumentaryScene(
@@ -466,7 +498,7 @@ data class DocumentaryScene(
     val keyFigures: String = "",
     val subtitleCue: String = "",
     val soundCue: String = "",
-    val transitionStyle: String = "CROSSFADE",
+    val transitionStyle: String = "CROSSFADE|ZOOM_IN",
     val citationRef: String = "",
     val disputedNote: String = "",
     val localImagePath: String = "",
@@ -474,4 +506,11 @@ data class DocumentaryScene(
     val updatedAt: Timestamp? = null
 ) {
     fun visualStyleEnum(): HistoricalVisualStyle = HistoricalVisualStyle.fromRaw(visualStyle)
+    fun transitionMode(): TransitionMode = TransitionMode.fromRaw(transitionStyle)
+    fun cameraMotion(): CameraMotion = CameraMotion.fromRaw(transitionStyle, orderIndex)
+
+    companion object {
+        fun encodeTransitionAndMotion(transition: TransitionMode, motion: CameraMotion): String =
+            "${transition.name}|${motion.name}"
+    }
 }

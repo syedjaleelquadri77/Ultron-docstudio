@@ -10,6 +10,7 @@ import com.example.ai.DocumentaryAiService
 import com.example.data.DocumentaryRepository
 import com.example.media.DocumentaryExportEngine
 import com.example.media.ExportArtifacts
+import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DEFAULT_DOCUMENTARY_CHAPTERS
 import com.example.model.DocumentaryCategory
@@ -21,6 +22,7 @@ import com.example.model.ProductionProgress
 import com.example.model.ProductionStage
 import com.example.model.ReferenceAttachment
 import com.example.model.SoundscapePreset
+import com.example.model.TransitionMode
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -64,6 +66,15 @@ data class CreationDraft(
     val chapters: List<String> = DEFAULT_DOCUMENTARY_CHAPTERS,
     val userSources: List<String> = emptyList(),
     val attachments: List<ReferenceAttachment> = emptyList()
+)
+
+data class StoryboardCreatorUiState(
+    val running: Boolean = false,
+    val progress: Float = 0f,
+    val statusText: String = "",
+    val completedFrames: Int = 0,
+    val totalFrames: Int = 0,
+    val errorMessage: String? = null
 )
 
 data class ExportUiState(
@@ -137,6 +148,9 @@ class DocumentaryStudioViewModel(
     private val _productionProgress = MutableStateFlow(ProductionProgress())
     val productionProgress: StateFlow<ProductionProgress> = _productionProgress.asStateFlow()
 
+    private val _storyboardCreatorState = MutableStateFlow(StoryboardCreatorUiState())
+    val storyboardCreatorState: StateFlow<StoryboardCreatorUiState> = _storyboardCreatorState.asStateFlow()
+
     private val _sceneErrors = MutableStateFlow<Map<String, String>>(emptyMap())
     val sceneErrors: StateFlow<Map<String, String>> = _sceneErrors.asStateFlow()
 
@@ -153,16 +167,21 @@ class DocumentaryStudioViewModel(
     val userBannerMessage: StateFlow<String?> = _userBannerMessage.asStateFlow()
 
     private var productionJob: Job? = null
+    private var storyboardCreatorJob: Job? = null
 
     fun openProject(docId: String) {
         _selectedProjectId.value = docId
         _exportState.value = ExportUiState()
+        _storyboardCreatorState.value = StoryboardCreatorUiState()
         _sceneErrors.value = emptyMap()
     }
 
     fun closeProject() {
+        storyboardCreatorJob?.cancel()
+        storyboardCreatorJob = null
         _selectedProjectId.value = null
         _exportState.value = ExportUiState()
+        _storyboardCreatorState.value = StoryboardCreatorUiState()
     }
 
     fun clearBannerMessage() {
@@ -290,7 +309,9 @@ class DocumentaryStudioViewModel(
         productionJob = viewModelScope.launch {
             val completed = mutableSetOf<ProductionStage>()
             var createdDocId: String? = null
+            var activeStageLabel = "Research"
             fun report(stage: ProductionStage, detail: String, progress: Float) {
+                activeStageLabel = stage.label
                 _productionProgress.value = ProductionProgress(
                     active = true,
                     currentStage = stage,
@@ -314,7 +335,7 @@ class DocumentaryStudioViewModel(
                 )
                 completed.add(ProductionStage.RESEARCH)
 
-                // Stage 2 & 3 & 4: Script, Storyboard & Multilingual Narration
+                // Stage 2, 3 & 4: Full-Length Script-Matched Storyboard & Multilingual Narration
                 report(ProductionStage.SCRIPT, "Writing structured documentary script across ${currentDraft.chapters.size} chapters...", 0.22f)
                 val generatedScenes = aiService.generateStoryboard(
                     topic = effectiveTopic,
@@ -327,7 +348,7 @@ class DocumentaryStudioViewModel(
                     userTranscript = currentDraft.transcript
                 )
                 completed.add(ProductionStage.SCRIPT)
-                report(ProductionStage.STORYBOARD, "Assembling ${generatedScenes.size} storyboard scenes with visual cues...", 0.34f)
+                report(ProductionStage.STORYBOARD, "Assembling ${generatedScenes.size} unique storyboard frames with smooth transitions...", 0.34f)
                 completed.add(ProductionStage.STORYBOARD)
 
                 report(
@@ -336,6 +357,10 @@ class DocumentaryStudioViewModel(
                     0.42f
                 )
                 completed.add(ProductionStage.NARRATION)
+
+                val assembledScript = currentDraft.transcript.ifBlank {
+                    generatedScenes.joinToString("\n\n") { "[${it.chapterTitle}] ${it.narrationText}" }
+                }
 
                 // Persist project shell first so we have a real docId for local visual files & subcollection
                 val initialProject = DocumentaryProject(
@@ -352,7 +377,7 @@ class DocumentaryStudioViewModel(
                     status = "PRODUCING",
                     logline = research.logline,
                     historicalPeriod = research.historicalPeriod,
-                    userTranscript = currentDraft.transcript,
+                    userTranscript = assembledScript.take(20000),
                     chapters = currentDraft.chapters,
                     researchSummary = research.researchSummary,
                     establishedFacts = research.establishedFacts,
@@ -368,15 +393,16 @@ class DocumentaryStudioViewModel(
                 }
                 createdDocId = docId
 
-                // Stage 5: Historical Visual Generation via Nano Banana 2.1
+                // Stage 5: Unique Historical Visual Generation via Nano Banana 2.1 (Zero Repeated Frames)
                 val scenesWithVisuals = mutableListOf<DocumentaryScene>()
                 val visualErrors = mutableMapOf<String, String>()
+                val generatedSummaries = mutableListOf<String>()
                 val totalScenes = generatedScenes.size.coerceAtLeast(1)
 
                 generatedScenes.forEachIndexed { idx, scene ->
                     report(
                         ProductionStage.VISUAL_GENERATION,
-                        "Generating period visual ${idx + 1}/$totalScenes: ${scene.sceneTitle}...",
+                        "Generating unique visual frame ${idx + 1}/$totalScenes: ${scene.sceneTitle}...",
                         0.45f + 0.30f * (idx.toFloat() / totalScenes.toFloat())
                     )
                     val imagePath = try {
@@ -386,21 +412,23 @@ class DocumentaryStudioViewModel(
                             sceneIndex = idx,
                             scene = scene,
                             historicalPeriod = research.historicalPeriod,
-                            outputFormat = currentDraft.outputFormat
+                            outputFormat = currentDraft.outputFormat,
+                            previousSceneSummaries = generatedSummaries
                         )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.e(TAG, "Historical visual generation failed for scene $idx", e)
-                        visualErrors["idx_$idx"] = e.localizedMessage ?: "Visual generation failed"
+                        Log.e(TAG, "Historical visual generation failed for frame $idx", e)
+                        visualErrors["idx_$idx"] = aiService.formatDetailedAiError(e, "Frame ${idx + 1} visual")
                         ""
                     }
+                    generatedSummaries.add("${scene.sceneTitle} (${scene.visualStyleEnum().displayName})")
                     scenesWithVisuals.add(scene.copy(docId = docId, localImagePath = imagePath))
                 }
                 completed.add(ProductionStage.VISUAL_GENERATION)
 
                 // Stage 6, 7, 8: Automatic Editing, Sound Design, Subtitles
-                report(ProductionStage.EDITING, "Matching scene transitions, color grading & historical overlays...", 0.78f)
+                report(ProductionStage.EDITING, "Matching smooth transitions, camera motions & color grading...", 0.78f)
                 completed.add(ProductionStage.EDITING)
 
                 report(ProductionStage.SOUND_DESIGN, "Configuring ${currentDraft.soundscape.displayName} score & sound cues...", 0.83f)
@@ -427,7 +455,6 @@ class DocumentaryStudioViewModel(
                     throw IllegalStateException(err.localizedMessage ?: "Failed to save storyboard scenes.")
                 }
 
-                // Map visual generation errors to actual Firestore scene IDs so user can retry per scene transparently
                 val mappedErrors = mutableMapOf<String, String>()
                 savedSceneIds.forEachIndexed { idx, sceneId ->
                     visualErrors["idx_$idx"]?.let { msg -> mappedErrors[sceneId] = msg }
@@ -451,14 +478,17 @@ class DocumentaryStudioViewModel(
                 openProject(docId)
                 onReadyToOpen(docId)
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Documentary production timed out", e)
+                Log.e(TAG, "Documentary production timed out during $activeStageLabel", e)
                 createdDocId?.let { id ->
                     withContext(NonCancellable) {
                         repository.updateProject(id, mapOf("status" to "FAILED"))
                     }
                 }
                 _productionProgress.update {
-                    it.copy(active = false, errorMessage = "AI production timed out. Please try again.")
+                    it.copy(
+                        active = false,
+                        errorMessage = "$activeStageLabel timed out. Please check your connection and try again."
+                    )
                 }
             } catch (e: CancellationException) {
                 createdDocId?.let { id ->
@@ -469,7 +499,7 @@ class DocumentaryStudioViewModel(
                 _productionProgress.value = ProductionProgress(active = false)
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Documentary production failed", e)
+                Log.e(TAG, "Documentary production failed during $activeStageLabel", e)
                 createdDocId?.let { id ->
                     withContext(NonCancellable) {
                         repository.updateProject(id, mapOf("status" to "FAILED"))
@@ -478,7 +508,7 @@ class DocumentaryStudioViewModel(
                 _productionProgress.update {
                     it.copy(
                         active = false,
-                        errorMessage = e.localizedMessage ?: "Documentary production failed."
+                        errorMessage = aiService.formatDetailedAiError(e, activeStageLabel)
                     )
                 }
             }
@@ -493,6 +523,308 @@ class DocumentaryStudioViewModel(
 
     fun dismissProductionError() {
         _productionProgress.update { it.copy(errorMessage = null) }
+    }
+
+    // --- DEDICATED AI SCRIPT-TO-STORYBOARD CREATOR (FULL-LENGTH UNIQUE FRAMES) ---
+
+    fun buildStoryboardFromScript(
+        context: Context,
+        fullScript: String,
+        targetFrameCount: Int,
+        preferredTransition: TransitionMode?,
+        autoGenerateAllFrames: Boolean
+    ) {
+        val project = activeProject.value ?: return
+        val cleanedScript = fullScript.trim()
+        if (cleanedScript.length < 20) {
+            _userBannerMessage.value = "Enter or paste at least a short documentary script to build the storyboard."
+            return
+        }
+
+        storyboardCreatorJob?.cancel()
+        storyboardCreatorJob = viewModelScope.launch {
+            val safeFrameCount = targetFrameCount.coerceIn(4, 24)
+            _storyboardCreatorState.value = StoryboardCreatorUiState(
+                running = true,
+                progress = 0.04f,
+                statusText = "Analyzing full script & planning $safeFrameCount unique video frames...",
+                completedFrames = 0,
+                totalFrames = safeFrameCount
+            )
+            _sceneErrors.value = emptyMap()
+
+            try {
+                val sourcesSummary = project.parsedSources()
+                    .joinToString("; ") { "${it.title} (${it.authorOrOrigin}, ${it.year})" }
+                val disputedSummary = project.disputedAccounts.joinToString("; ")
+
+                // Step 1: Batched AI Script-to-Frame Storyboard Breakdown with Anti-Repetition Enforcement
+                val plannedFrames = aiService.generateFullScriptStoryboard(
+                    title = project.title,
+                    topic = project.topic,
+                    historicalPeriod = project.historicalPeriod,
+                    category = project.categoryEnum(),
+                    narrationPreset = project.narrationEnum(),
+                    chapters = project.chapters,
+                    outputFormat = project.outputFormatEnum(),
+                    fullScript = cleanedScript,
+                    verifiedSourcesSummary = sourcesSummary,
+                    disputedSummary = disputedSummary,
+                    targetFrameCount = safeFrameCount,
+                    preferredTransition = preferredTransition,
+                    onBatchProgress = { doneBatches, totalBatches, msg ->
+                        val frac = 0.06f + 0.24f * (doneBatches.toFloat() / totalBatches.coerceAtLeast(1).toFloat())
+                        _storyboardCreatorState.update {
+                            it.copy(progress = frac, statusText = msg)
+                        }
+                    }
+                )
+
+                // Step 2: Persist the full storyboard structure to Firestore immediately so user sees every beat
+                _storyboardCreatorState.update {
+                    it.copy(
+                        progress = 0.32f,
+                        statusText = "Saving ${plannedFrames.size} storyboard beats to project...",
+                        totalFrames = plannedFrames.size
+                    )
+                }
+
+                // Clean up stale local frame PNGs from previous storyboard to keep device storage tidy
+                withContext(Dispatchers.IO) {
+                    val dir = File(context.applicationContext.filesDir, "documentaries/${project.id}")
+                    dir.listFiles()?.filter { it.name.endsWith(".png") }?.forEach { it.delete() }
+                }
+
+                val savedSceneIds = repository.replaceProjectScenes(project.id, plannedFrames).getOrElse { err ->
+                    throw IllegalStateException(err.localizedMessage ?: "Failed to save new storyboard.")
+                }
+
+                repository.updateProject(
+                    docId = project.id,
+                    updates = mapOf(
+                        "userTranscript" to cleanedScript.take(20000),
+                        "sceneCount" to plannedFrames.size.coerceIn(0, 60)
+                    )
+                )
+
+                // Step 3: Render unique AI image for every single frame (no repeated images!)
+                if (autoGenerateAllFrames) {
+                    val priorSummaries = mutableListOf<String>()
+                    var failedCount = 0
+
+                    plannedFrames.forEachIndexed { idx, scene ->
+                        val sceneId = savedSceneIds.getOrNull(idx) ?: return@forEachIndexed
+                        _busySceneIds.update { it + sceneId }
+                        _storyboardCreatorState.update {
+                            it.copy(
+                                progress = 0.34f + 0.64f * (idx.toFloat() / plannedFrames.size.coerceAtLeast(1).toFloat()),
+                                statusText = "Rendering unique AI frame ${idx + 1}/${plannedFrames.size}: ${scene.sceneTitle}...",
+                                completedFrames = idx,
+                                totalFrames = plannedFrames.size
+                            )
+                        }
+                        try {
+                            val imagePath = aiService.generateHistoricalVisual(
+                                context = context,
+                                docId = project.id,
+                                sceneIndex = idx,
+                                scene = scene,
+                                historicalPeriod = project.historicalPeriod,
+                                outputFormat = project.outputFormatEnum(),
+                                previousSceneSummaries = priorSummaries
+                            )
+                            repository.updateScene(
+                                docId = project.id,
+                                sceneId = sceneId,
+                                updates = mapOf("localImagePath" to imagePath.take(500))
+                            )
+                            priorSummaries.add("${scene.sceneTitle} (${scene.visualStyleEnum().displayName})")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failedCount++
+                            Log.e(TAG, "Storyboard Creator failed rendering frame ${idx + 1}", e)
+                            _sceneErrors.update {
+                                it + (sceneId to aiService.formatDetailedAiError(e, "Frame ${idx + 1}"))
+                            }
+                        } finally {
+                            _busySceneIds.update { it - sceneId }
+                        }
+                    }
+
+                    val summaryMsg = if (failedCount == 0) {
+                        "Storyboard complete: ${plannedFrames.size} unique video frames ready with smooth transitions."
+                    } else {
+                        "Storyboard built (${plannedFrames.size - failedCount}/${plannedFrames.size} frames rendered). Tap 'Generate Missing Frames' to retry failed frames."
+                    }
+                    _storyboardCreatorState.value = StoryboardCreatorUiState(
+                        running = false,
+                        progress = 1f,
+                        statusText = summaryMsg,
+                        completedFrames = plannedFrames.size - failedCount,
+                        totalFrames = plannedFrames.size
+                    )
+                    _userBannerMessage.value = summaryMsg
+                } else {
+                    _storyboardCreatorState.value = StoryboardCreatorUiState(
+                        running = false,
+                        progress = 1f,
+                        statusText = "${plannedFrames.size} unique storyboard beats ready. Tap 'Generate Missing Frames' to render images.",
+                        completedFrames = 0,
+                        totalFrames = plannedFrames.size
+                    )
+                }
+            } catch (e: CancellationException) {
+                _storyboardCreatorState.value = StoryboardCreatorUiState(running = false)
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI Storyboard Creator failed", e)
+                _storyboardCreatorState.value = StoryboardCreatorUiState(
+                    running = false,
+                    errorMessage = aiService.formatDetailedAiError(e, "AI Storyboard Creator")
+                )
+            }
+        }
+    }
+
+    fun generateAllMissingFrames(context: Context) {
+        val project = activeProject.value ?: return
+        val scenes = activeScenes.value
+        val missing = scenes.filter { s ->
+            s.localImagePath.isBlank() || !File(s.localImagePath).exists()
+        }
+        if (missing.isEmpty()) {
+            _userBannerMessage.value = "All ${scenes.size} storyboard frames already have unique images."
+            return
+        }
+
+        storyboardCreatorJob?.cancel()
+        storyboardCreatorJob = viewModelScope.launch {
+            _storyboardCreatorState.value = StoryboardCreatorUiState(
+                running = true,
+                progress = 0.05f,
+                statusText = "Rendering ${missing.size} missing unique video frames...",
+                completedFrames = 0,
+                totalFrames = missing.size
+            )
+            val existingSummaries = scenes
+                .filter { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
+                .map { "${it.sceneTitle} (${it.visualStyleEnum().displayName})" }
+                .toMutableList()
+
+            var generatedCount = 0
+            try {
+                missing.forEachIndexed { i, scene ->
+                    _busySceneIds.update { it + scene.id }
+                    _sceneErrors.update { it - scene.id }
+                    _storyboardCreatorState.update {
+                        it.copy(
+                            progress = (i.toFloat() / missing.size.coerceAtLeast(1).toFloat()).coerceIn(0.05f, 0.95f),
+                            statusText = "Rendering unique frame ${i + 1}/${missing.size}: ${scene.sceneTitle}...",
+                            completedFrames = generatedCount,
+                            totalFrames = missing.size
+                        )
+                    }
+                    try {
+                        val path = aiService.generateHistoricalVisual(
+                            context = context,
+                            docId = project.id,
+                            sceneIndex = scene.orderIndex,
+                            scene = scene,
+                            historicalPeriod = project.historicalPeriod,
+                            outputFormat = project.outputFormatEnum(),
+                            previousSceneSummaries = existingSummaries
+                        )
+                        repository.updateScene(
+                            docId = project.id,
+                            sceneId = scene.id,
+                            updates = mapOf("localImagePath" to path.take(500))
+                        )
+                        existingSummaries.add("${scene.sceneTitle} (${scene.visualStyleEnum().displayName})")
+                        generatedCount++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed generating missing frame ${scene.orderIndex + 1}", e)
+                        _sceneErrors.update {
+                            it + (scene.id to aiService.formatDetailedAiError(e, "Frame ${scene.orderIndex + 1}"))
+                        }
+                    } finally {
+                        _busySceneIds.update { it - scene.id }
+                    }
+                }
+                _storyboardCreatorState.value = StoryboardCreatorUiState(
+                    running = false,
+                    progress = 1f,
+                    statusText = "Rendered $generatedCount/${missing.size} missing frames.",
+                    completedFrames = generatedCount,
+                    totalFrames = missing.size
+                )
+            } catch (e: CancellationException) {
+                _storyboardCreatorState.value = StoryboardCreatorUiState(running = false)
+                throw e
+            }
+        }
+    }
+
+    fun cancelStoryboardCreator() {
+        storyboardCreatorJob?.cancel()
+        storyboardCreatorJob = null
+        _storyboardCreatorState.value = StoryboardCreatorUiState(running = false)
+    }
+
+    fun dismissStoryboardCreatorError() {
+        _storyboardCreatorState.update { it.copy(errorMessage = null) }
+    }
+
+    fun updateSceneTransitionAndMotion(
+        scene: DocumentaryScene,
+        transition: TransitionMode,
+        motion: CameraMotion
+    ) {
+        val project = activeProject.value ?: return
+        val encoded = DocumentaryScene.encodeTransitionAndMotion(transition, motion)
+        viewModelScope.launch {
+            repository.updateScene(
+                docId = project.id,
+                sceneId = scene.id,
+                updates = mapOf("transitionStyle" to encoded)
+            )
+        }
+    }
+
+    fun moveSceneOrder(sceneIndex: Int, delta: Int) {
+        val project = activeProject.value ?: return
+        val scenes = activeScenes.value
+        val target = sceneIndex + delta
+        if (sceneIndex !in scenes.indices || target !in scenes.indices) return
+        val reordered = scenes.toMutableList()
+        val moved = reordered.removeAt(sceneIndex)
+        reordered.add(target, moved)
+        viewModelScope.launch {
+            repository.reorderScenes(project.id, reordered)
+        }
+    }
+
+    fun deleteSceneFrame(context: Context, scene: DocumentaryScene) {
+        val project = activeProject.value ?: return
+        val scenes = activeScenes.value
+        if (scenes.size <= 1) {
+            _userBannerMessage.value = "A documentary must keep at least one storyboard frame."
+            return
+        }
+        viewModelScope.launch {
+            repository.deleteScene(project.id, scene.id).onSuccess {
+                if (scene.localImagePath.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { File(scene.localImagePath).delete() }
+                    }
+                }
+                val remaining = scenes.filterNot { it.id == scene.id }
+                repository.reorderScenes(project.id, remaining)
+                repository.updateProject(project.id, mapOf("sceneCount" to remaining.size.coerceIn(0, 60)))
+            }
+        }
     }
 
     // --- SCENE-LEVEL REVISIONS & VISUAL REGENERATION ---
@@ -513,13 +845,17 @@ class DocumentaryStudioViewModel(
                 val revised = aiService.reviseScene(project, scene, directorNote)
                 var imagePath = revised.localImagePath
                 if (regenerateVisual) {
+                    val otherSummaries = activeScenes.value
+                        .filter { it.id != scene.id }
+                        .map { "${it.sceneTitle} (${it.visualStyleEnum().displayName})" }
                     imagePath = aiService.generateHistoricalVisual(
                         context = context,
                         docId = project.id,
                         sceneIndex = scene.orderIndex,
                         scene = revised,
                         historicalPeriod = project.historicalPeriod,
-                        outputFormat = project.outputFormatEnum()
+                        outputFormat = project.outputFormatEnum(),
+                        previousSceneSummaries = otherSummaries
                     )
                 }
                 val safeFactStatus = if (revised.factStatus in listOf("ESTABLISHED", "DISPUTED", "RECONSTRUCTION")) {
@@ -543,7 +879,7 @@ class DocumentaryStudioViewModel(
                         "keyFigures" to revised.keyFigures.take(300),
                         "subtitleCue" to revised.subtitleCue.ifBlank { revised.narrationText }.take(5000),
                         "soundCue" to revised.soundCue.take(300),
-                        "transitionStyle" to revised.transitionStyle.ifBlank { "CROSSFADE" }.take(60),
+                        "transitionStyle" to revised.transitionStyle.ifBlank { "CROSSFADE|ZOOM_IN" }.take(60),
                         "citationRef" to revised.citationRef.take(400),
                         "disputedNote" to revised.disputedNote.take(600),
                         "localImagePath" to imagePath.take(500)
@@ -556,7 +892,7 @@ class DocumentaryStudioViewModel(
             } catch (e: Exception) {
                 Log.e(TAG, "Scene revision failed", e)
                 _sceneErrors.update {
-                    it + (scene.id to (e.localizedMessage ?: "AI scene revision failed."))
+                    it + (scene.id to aiService.formatDetailedAiError(e, "AI Scene Revision"))
                 }
             } finally {
                 _busySceneIds.update { it - scene.id }
@@ -599,25 +935,29 @@ class DocumentaryStudioViewModel(
             _busySceneIds.update { it + scene.id }
             _sceneErrors.update { it - scene.id }
             try {
+                val otherSummaries = activeScenes.value
+                    .filter { it.id != scene.id }
+                    .map { "${it.sceneTitle} (${it.visualStyleEnum().displayName})" }
                 val path = aiService.generateHistoricalVisual(
                     context = context,
                     docId = project.id,
                     sceneIndex = scene.orderIndex,
                     scene = scene,
                     historicalPeriod = project.historicalPeriod,
-                    outputFormat = project.outputFormatEnum()
+                    outputFormat = project.outputFormatEnum(),
+                    previousSceneSummaries = otherSummaries
                 )
                 repository.updateScene(
                     docId = project.id,
                     sceneId = scene.id,
-                    updates = mapOf("localImagePath" to path)
+                    updates = mapOf("localImagePath" to path.take(500))
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Visual regeneration failed for scene ${scene.id}", e)
                 _sceneErrors.update {
-                    it + (scene.id to (e.localizedMessage ?: "Historical visual generation failed."))
+                    it + (scene.id to aiService.formatDetailedAiError(e, "Visual Regeneration"))
                 }
             } finally {
                 _busySceneIds.update { it - scene.id }
@@ -646,7 +986,7 @@ class DocumentaryStudioViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "QC audit failed", e)
-                _userBannerMessage.value = e.localizedMessage ?: "Quality control audit failed."
+                _userBannerMessage.value = aiService.formatDetailedAiError(e, "Quality Control Audit")
             } finally {
                 _qcRunning.value = false
             }
@@ -677,7 +1017,7 @@ class DocumentaryStudioViewModel(
             return
         }
         viewModelScope.launch {
-            _exportState.value = ExportUiState(exporting = true, progress = 0.04f, statusText = "Initializing H.264 cinema encoder...")
+            _exportState.value = ExportUiState(exporting = true, progress = 0.04f, statusText = "Initializing 24fps H.264 cinema encoder...")
             try {
                 val artifacts = DocumentaryExportEngine.exportFullDocumentaryPackage(
                     context = context,
@@ -694,7 +1034,7 @@ class DocumentaryStudioViewModel(
                 _exportState.value = ExportUiState(
                     exporting = false,
                     progress = 1f,
-                    statusText = "Export complete: MP4 video, SRT subtitles, and screenplay ready.",
+                    statusText = "Full-length 24fps MP4 with smooth transitions, SRT subtitles & screenplay ready.",
                     artifacts = artifacts
                 )
             } catch (e: CancellationException) {

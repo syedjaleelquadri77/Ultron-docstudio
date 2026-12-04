@@ -1,7 +1,9 @@
 package com.example.ui.workspace
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,27 +18,37 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BurstMode
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.MovieFilter
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Timeline
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -45,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,33 +70,295 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.model.CameraMotion
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.TransitionMode
 import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.DisputedAmber
 import com.example.ui.theme.DisputedContainer
 import com.example.ui.theme.DocumentaryCrimson
 import com.example.ui.theme.VerifiedContainer
 import com.example.ui.theme.VerifiedEmerald
+import com.example.viewmodel.StoryboardCreatorUiState
 import java.io.File
 
 @Composable
 fun StoryboardTabContent(
+    project: DocumentaryProject,
     scenes: List<DocumentaryScene>,
+    storyboardCreatorState: StoryboardCreatorUiState,
     busySceneIds: Set<String>,
     sceneErrors: Map<String, String>,
+    onBuildStoryboardFromScript: (String, Int, TransitionMode?, Boolean) -> Unit,
+    onGenerateMissingFrames: () -> Unit,
+    onCancelStoryboardCreator: () -> Unit,
+    onDismissStoryboardError: () -> Unit,
+    onUpdateTransitionAndMotion: (DocumentaryScene, TransitionMode, CameraMotion) -> Unit,
+    onMoveScene: (Int, Int) -> Unit,
+    onDeleteScene: (DocumentaryScene) -> Unit,
     onRegenerateVisual: (DocumentaryScene) -> Unit,
     onReviseWithAi: (DocumentaryScene, String, Boolean) -> Unit,
     onSaveManualEdit: (DocumentaryScene, String, String, String, String, String, Boolean) -> Unit
 ) {
     var editingScene by remember { mutableStateOf<DocumentaryScene?>(null) }
+    var transitionEditScene by remember { mutableStateOf<DocumentaryScene?>(null) }
+    var creatorExpanded by remember { mutableStateOf(false) }
+
+    val defaultScript = remember(project.id, project.userTranscript, scenes.size) {
+        project.userTranscript.ifBlank {
+            scenes.joinToString("\n\n") { "[${it.chapterTitle}] ${it.narrationText}" }
+        }
+    }
+    var scriptInput by remember(project.id) { mutableStateOf(defaultScript) }
+    var targetFrames by remember(project.id) { mutableIntStateOf(12) }
+    var selectedTransition by remember(project.id) { mutableStateOf<TransitionMode?>(null) }
+    var autoRenderAll by remember { mutableStateOf(true) }
+
+    val renderedCount = remember(scenes) {
+        scenes.count { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
+    }
+    val missingCount = (scenes.size - renderedCount).coerceAtLeast(0)
+    val totalVideoSeconds = remember(scenes) { scenes.sumOf { it.durationSeconds.coerceIn(5, 30) } }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        items(scenes, key = { it.id.ifBlank { it.orderIndex.toString() } }) { scene ->
+        // AI SCRIPT-TO-STORYBOARD CREATOR PANEL
+        item(key = "ai_storyboard_creator_panel") {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                    .testTag("ai_storyboard_creator_card")
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.BurstMode,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "AI STORYBOARD CREATOR",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "${scenes.size} Unique Frames • $renderedCount Rendered • ~${totalVideoSeconds}s Video",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                if (scriptInput.isBlank()) scriptInput = defaultScript
+                                creatorExpanded = !creatorExpanded
+                            },
+                            modifier = Modifier.testTag("toggle_storyboard_creator_button")
+                        ) {
+                            Icon(Icons.Filled.Tune, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (creatorExpanded) "Hide" else "Script Studio",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    if (storyboardCreatorState.running) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { storyboardCreatorState.progress.coerceIn(0.04f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = storyboardCreatorState.statusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onCancelStoryboardCreator) {
+                                Text("Cancel", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    } else if (storyboardCreatorState.statusText.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = storyboardCreatorState.statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VerifiedEmerald
+                        )
+                    }
+
+                    if (!storyboardCreatorState.errorMessage.isNullOrBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            color = CrimsonContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = storyboardCreatorState.errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = DocumentaryCrimson,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = onDismissStoryboardError) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                    }
+
+                    if (missingCount > 0 && !storyboardCreatorState.running) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onGenerateMissingFrames,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("generate_missing_frames_button")
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Generate All $missingCount Missing Unique Frames")
+                        }
+                    }
+
+                    AnimatedVisibility(visible = creatorExpanded) {
+                        Column(modifier = Modifier.padding(top = 12.dp)) {
+                            Text(
+                                text = "Paste or edit your full documentary script below. AI breaks it beat-by-beat into unique non-repeating video frames with varied camera motion and smooth transitions.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = scriptInput,
+                                onValueChange = { scriptInput = it },
+                                label = { Text("Full Documentary Script") },
+                                placeholder = { Text("Paste full narration script or edit existing script...") },
+                                minLines = 4,
+                                maxLines = 8,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("storyboard_script_input")
+                            )
+
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "FULL-LENGTH FRAME COUNT (ZERO REPEATED IMAGES)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(8, 12, 16, 20, 24).forEach { count ->
+                                    FilterChip(
+                                        selected = targetFrames == count,
+                                        onClick = { targetFrames = count },
+                                        label = { Text("$count Frames") }
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "SMOOTH TRANSITION PRESET",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilterChip(
+                                    selected = selectedTransition == null,
+                                    onClick = { selectedTransition = null },
+                                    label = { Text("Auto Cinema Mix") }
+                                )
+                                TransitionMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = selectedTransition == mode,
+                                        onClick = { selectedTransition = mode },
+                                        label = { Text(mode.displayName) }
+                                    )
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = autoRenderAll,
+                                    onCheckedChange = { autoRenderAll = it }
+                                )
+                                Text(
+                                    text = "Auto-generate unique AI artwork for every frame",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+                            Button(
+                                onClick = {
+                                    onBuildStoryboardFromScript(
+                                        scriptInput,
+                                        targetFrames,
+                                        selectedTransition,
+                                        autoRenderAll
+                                    )
+                                },
+                                enabled = !storyboardCreatorState.running && scriptInput.trim().length >= 20,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                                    .testTag("build_full_storyboard_button")
+                            ) {
+                                Icon(Icons.Filled.AutoAwesome, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "CREATE $targetFrames-FRAME AI STORYBOARD",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        itemsIndexed(scenes, key = { idx, s -> s.id.ifBlank { "idx_$idx" } }) { idx, scene ->
             val isBusy = scene.id in busySceneIds
             val errorMsg = sceneErrors[scene.id]
             val imageFile = remember(scene.localImagePath) {
@@ -102,10 +377,10 @@ fun StoryboardTabContent(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "SCENE ${scene.orderIndex + 1} • ${scene.chapterTitle.uppercase()}",
+                            text = "FRAME ${idx + 1} • ${scene.chapterTitle.uppercase()}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.weight(1f)
@@ -118,7 +393,37 @@ fun StoryboardTabContent(
                     }
 
                     Spacer(Modifier.height(6.dp))
-                    Text(scene.sceneTitle, style = MaterialTheme.typography.titleLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = scene.sceneTitle,
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { onMoveScene(idx, -1) },
+                            enabled = idx > 0 && !storyboardCreatorState.running,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Filled.ArrowUpward, "Move frame up", modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = { onMoveScene(idx, 1) },
+                            enabled = idx < scenes.lastIndex && !storyboardCreatorState.running,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Filled.ArrowDownward, "Move frame down", modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = { onDeleteScene(scene) },
+                            enabled = scenes.size > 1 && !storyboardCreatorState.running,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Filled.DeleteOutline, "Delete frame", modifier = Modifier.size(16.dp))
+                        }
+                    }
 
                     val meta = listOf(scene.dateLabel, scene.locationLabel, "${scene.durationSeconds}s")
                         .filter { it.isNotBlank() }
@@ -132,7 +437,34 @@ fun StoryboardTabContent(
                         )
                     }
 
-                    Spacer(Modifier.height(10.dp))
+                    // Transition & Camera Motion Pill Bar
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MovieFilter,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "${scene.transitionMode().displayName} • ${scene.cameraMotion().displayName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { transitionEditScene = scene },
+                            enabled = !isBusy
+                        ) {
+                            Text("Motion", maxLines = 1, softWrap = false)
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
 
                     // Generated Historical Visual Preview or Transparent Loading / Error State
                     Box(
@@ -149,7 +481,7 @@ fun StoryboardTabContent(
                                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                                     Spacer(Modifier.height(8.dp))
                                     Text(
-                                        "Generating historical visual (30–60s)...",
+                                        "Generating unique AI frame (30–60s)...",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
@@ -235,7 +567,7 @@ fun StoryboardTabContent(
                         ) {
                             Icon(Icons.Filled.Edit, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Revise Scene")
+                            Text("Revise Frame")
                         }
                         Button(
                             onClick = { onRegenerateVisual(scene) },
@@ -247,7 +579,7 @@ fun StoryboardTabContent(
                         ) {
                             Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (imageFile == null) "Generate Visual" else "Regenerate")
+                            Text(if (imageFile == null) "Generate Frame" else "Regenerate")
                         }
                     }
                 }
@@ -269,6 +601,66 @@ fun StoryboardTabContent(
             }
         )
     }
+
+    transitionEditScene?.let { scene ->
+        TransitionMotionDialog(
+            scene = scene,
+            onDismiss = { transitionEditScene = null },
+            onSave = { transition, motion ->
+                onUpdateTransitionAndMotion(scene, transition, motion)
+                transitionEditScene = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun TransitionMotionDialog(
+    scene: DocumentaryScene,
+    onDismiss: () -> Unit,
+    onSave: (TransitionMode, CameraMotion) -> Unit
+) {
+    var selectedTransition by remember(scene.id) { mutableStateOf(scene.transitionMode()) }
+    var selectedMotion by remember(scene.id) { mutableStateOf(scene.cameraMotion()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Smooth Transition & Camera") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Transition into Next Frame", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                TransitionMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = selectedTransition == mode,
+                        onClick = { selectedTransition = mode },
+                        label = { Text(mode.displayName) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text("Frame Camera Motion", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                CameraMotion.entries.forEach { motion ->
+                    FilterChip(
+                        selected = selectedMotion == motion,
+                        onClick = { selectedMotion = motion },
+                        label = { Text(motion.displayName) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(selectedTransition, selectedMotion) }) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable

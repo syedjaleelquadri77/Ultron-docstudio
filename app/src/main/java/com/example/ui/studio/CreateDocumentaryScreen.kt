@@ -601,18 +601,23 @@ fun CreateDocumentaryScreen(
                     Spacer(Modifier.height(14.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = "DOCUMENTARY STRUCTURE (${draft.chapters.size} CHAPTERS)",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = { showStructureEditor = !showStructureEditor }) {
                             Icon(Icons.Filled.Tune, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(if (showStructureEditor) "Collapse" else "Customize")
+                            Text(
+                                text = if (showStructureEditor) "Collapse" else "Customize",
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
 

@@ -143,24 +143,15 @@ fun CinemaPreviewPlayer(
         }
     }
 
-    val kenBurnsTransition = rememberInfiniteTransition(label = "kenBurns")
-    val kenBurnsScale by kenBurnsTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = 1.09f,
+    val motionTransition = rememberInfiniteTransition(label = "cinemaMotion")
+    val motionProgress by motionTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 12_000, easing = LinearEasing),
+            animation = tween(durationMillis = 11_000, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "scale"
-    )
-    val kenBurnsShift by kenBurnsTransition.animateFloat(
-        initialValue = -14f,
-        targetValue = 14f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 12_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pan"
+        label = "motionProgress"
     )
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -176,12 +167,29 @@ fun CinemaPreviewPlayer(
             if (currentScene != null) {
                 AnimatedContent(
                     targetState = currentScene,
-                    transitionSpec = { fadeIn(tween(550)) togetherWith fadeOut(tween(450)) },
-                    label = "sceneCrossfade"
+                    transitionSpec = {
+                        when (targetState.transitionMode()) {
+                            com.example.model.TransitionMode.DIP_TO_BLACK ->
+                                fadeIn(tween(520, delayMillis = 220)) togetherWith fadeOut(tween(340))
+                            com.example.model.TransitionMode.KEN_BURNS_PUSH ->
+                                (androidx.compose.animation.slideInHorizontally(tween(650)) { it / 4 } + fadeIn(tween(650))) togetherWith
+                                    (androidx.compose.animation.slideOutHorizontally(tween(650)) { -it / 4 } + fadeOut(tween(520)))
+                            com.example.model.TransitionMode.MAP_WIPE ->
+                                (androidx.compose.animation.slideInHorizontally(tween(700)) { it / 2 } + fadeIn(tween(500))) togetherWith
+                                    fadeOut(tween(500))
+                            com.example.model.TransitionMode.IRIS_DISSOLVE ->
+                                (androidx.compose.animation.scaleIn(tween(680), initialScale = 0.94f) + fadeIn(tween(680))) togetherWith
+                                    (androidx.compose.animation.scaleOut(tween(520), targetScale = 1.04f) + fadeOut(tween(520)))
+                            com.example.model.TransitionMode.CROSSFADE ->
+                                fadeIn(tween(750)) togetherWith fadeOut(tween(650))
+                        }
+                    },
+                    label = "sceneSmoothTransition"
                 ) { scene ->
                     val imageFile = remember(scene.localImagePath) {
                         scene.localImagePath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
                     }
+                    val cameraMotion = scene.cameraMotion()
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (imageFile != null) {
@@ -194,9 +202,32 @@ fun CinemaPreviewPlayer(
                                     .fillMaxSize()
                                     .graphicsLayer {
                                         if (playing) {
-                                            scaleX = kenBurnsScale
-                                            scaleY = kenBurnsScale
-                                            translationX = kenBurnsShift
+                                            when (cameraMotion) {
+                                                com.example.model.CameraMotion.ZOOM_IN -> {
+                                                    val s = 1.0f + 0.10f * motionProgress
+                                                    scaleX = s; scaleY = s
+                                                }
+                                                com.example.model.CameraMotion.ZOOM_OUT -> {
+                                                    val s = 1.10f - 0.09f * motionProgress
+                                                    scaleX = s; scaleY = s
+                                                }
+                                                com.example.model.CameraMotion.PAN_LEFT -> {
+                                                    scaleX = 1.12f; scaleY = 1.12f
+                                                    translationX = 20f - 40f * motionProgress
+                                                }
+                                                com.example.model.CameraMotion.PAN_RIGHT -> {
+                                                    scaleX = 1.12f; scaleY = 1.12f
+                                                    translationX = -20f + 40f * motionProgress
+                                                }
+                                                com.example.model.CameraMotion.DRIFT_UP -> {
+                                                    scaleX = 1.10f; scaleY = 1.10f
+                                                    translationY = 16f - 32f * motionProgress
+                                                }
+                                                com.example.model.CameraMotion.STATIC_FOCUS -> {
+                                                    val s = 1.02f + 0.03f * motionProgress
+                                                    scaleX = s; scaleY = s
+                                                }
+                                            }
                                         }
                                     }
                             )

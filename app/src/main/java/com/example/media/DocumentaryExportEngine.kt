@@ -9,6 +9,7 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
@@ -23,14 +24,17 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
 import com.example.model.OutputFormat
+import com.example.model.TransitionMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import kotlin.math.hypot
 
 private const val TAG = "DocumentaryExportEngine"
 
@@ -42,9 +46,14 @@ data class ExportArtifacts(
 
 object DocumentaryExportEngine {
 
+    private const val EXPORT_FPS = 24
+    private const val INTRO_SECONDS = 3
+    private const val OUTRO_SECONDS = 3
+    private const val TRANSITION_FRAMES = 18 // 0.75s smooth transition at 24fps
+
     fun buildSrtContent(scenes: List<DocumentaryScene>): String {
         val sb = StringBuilder()
-        var cursorSec = 3 // Account for 3-second opening title slate
+        var cursorSec = INTRO_SECONDS
         scenes.forEachIndexed { idx, scene ->
             val duration = scene.durationSeconds.coerceIn(4, 60)
             val start = formatSrtTime(cursorSec)
@@ -90,14 +99,15 @@ object DocumentaryExportEngine {
             project.pronunciationGuide.forEach { sb.appendLine("- $it") }
             sb.appendLine()
         }
-        sb.appendLine("## Scene-by-Scene Script & Storyboard")
+        sb.appendLine("## Scene-by-Scene Script & Storyboard (${scenes.size} Unique Frames)")
         scenes.forEachIndexed { idx, scene ->
-            sb.appendLine("### Scene ${idx + 1}: ${scene.sceneTitle} (${scene.chapterTitle})")
-            sb.appendLine("- **Date / Location:** ${scene.dateLabel} — ${scene.locationLabel}")
+            sb.appendLine("### Frame ${idx + 1}: ${scene.sceneTitle} (${scene.chapterTitle})")
+            sb.appendLine("- **Date / Location:** ${scene.dateLabel} — ${scene.locationLabel} (${scene.durationSeconds}s)")
             sb.appendLine("- **Visual Style:** ${scene.visualStyleEnum().displayName} | **Disclosure:** ${if (scene.reconstructionLabeled) "AI Historical Reconstruction" else scene.factStatus}")
+            sb.appendLine("- **Transition / Camera:** ${scene.transitionMode().displayName} • ${scene.cameraMotion().displayName}")
             sb.appendLine("- **Narration:** ${scene.narrationText}")
             sb.appendLine("- **Visual Direction:** ${scene.visualPrompt}")
-            sb.appendLine("- **Sound Cue:** ${scene.soundCue} | **Transition:** ${scene.transitionStyle}")
+            sb.appendLine("- **Sound Cue:** ${scene.soundCue}")
             if (scene.citationRef.isNotBlank()) sb.appendLine("- **Citation:** ${scene.citationRef}")
             if (scene.disputedNote.isNotBlank()) sb.appendLine("- **Disputed Note:** ${scene.disputedNote}")
             sb.appendLine()
@@ -149,7 +159,7 @@ object DocumentaryExportEngine {
         onProgress: (Float, String) -> Unit
     ) {
         val formatEnum = project.outputFormatEnum()
-        // Safe hardware-compatible H.264 encoder dimensions (multiples of 16)
+        // Hardware-compatible H.264 encoder dimensions (multiples of 16)
         val width = when (formatEnum) {
             OutputFormat.YOUTUBE_16_9 -> 960
             OutputFormat.SHORTS_9_16 -> 544
@@ -160,8 +170,8 @@ object DocumentaryExportEngine {
             OutputFormat.SHORTS_9_16 -> 960
             OutputFormat.SQUARE_1_1 -> 720
         }
-        val fps = 12
-        val bitRate = 2_400_000
+        val fps = EXPORT_FPS
+        val bitRate = 3_600_000
         val colorGrade = project.colorGradeEnum()
 
         val mediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -233,57 +243,107 @@ object DocumentaryExportEngine {
                 drainEncoder(false)
             }
 
+            // Cap total full-length encode duration safely on mobile while preserving full script coverage
+            val totalScriptSeconds = scenes.sumOf { it.durationSeconds.coerceIn(5, 25) }.coerceAtLeast(1)
+            val durationScale = if (totalScriptSeconds > 180) 180f / totalScriptSeconds.toFloat() else 1f
             val totalSteps = (scenes.size + 2).coerceAtLeast(3)
 
-            // 1. Opening Title Sequence (3 seconds)
-            onProgress(0.08f, "Encoding opening cinema slate...")
-            val introFrames = fps * 3
+            // 1. Opening Title Sequence (3 seconds with smooth fade-in & fade-out)
+            onProgress(0.06f, "Encoding 24fps opening cinema slate...")
+            val introFrames = fps * INTRO_SECONDS
             for (f in 0 until introFrames) {
-                val alpha = ((f.toFloat() / fps.toFloat()).coerceIn(0f, 1f) * 255).toInt()
+                val t = f.toFloat() / introFrames.toFloat()
+                val fadeIn = (t / 0.30f).coerceIn(0f, 1f)
+                val fadeOut = ((1f - t) / 0.20f).coerceIn(0f, 1f)
+                val alpha = (smoothStep(minOf(fadeIn, fadeOut)) * 255).toInt().coerceIn(0, 255)
                 renderFrame { canvas ->
                     drawOpeningSlate(canvas, width, height, project, alpha)
                 }
             }
 
-            // 2. Storyboard Scenes (3.5s condensed export preview per scene with Ken Burns + Overlays + Subtitles)
-            val sceneFrames = (fps * 3.5f).toInt()
-            scenes.forEachIndexed { idx, scene ->
-                onProgress(
-                    0.12f + 0.76f * ((idx + 1).toFloat() / totalSteps.toFloat()),
-                    "Rendering scene ${idx + 1}/${scenes.size}: ${scene.sceneTitle}"
-                )
-                val bitmap = loadSceneBitmap(scene.localImagePath)
-                try {
-                    for (f in 0 until sceneFrames) {
-                        val progress = f.toFloat() / sceneFrames.toFloat()
+            // 2. Full-Length Script-Matched Storyboard Frames + Smooth Cinematic Transitions
+            // Keep at most 2 scaled bitmaps in memory at once for zero OOM risk
+            var currentBitmap: Bitmap? = scenes.firstOrNull()?.let { loadSampledBitmap(it.localImagePath, width, height) }
+            try {
+                scenes.forEachIndexed { idx, scene ->
+                    val nextScene = scenes.getOrNull(idx + 1)
+                    val nextBitmap = nextScene?.let { loadSampledBitmap(it.localImagePath, width, height) }
+                    val scaledDurationSec = (scene.durationSeconds.coerceIn(5, 25) * durationScale).coerceAtLeast(4f)
+                    val totalSceneFrames = (fps * scaledDurationSec).toInt().coerceAtLeast(fps * 4)
+                    val transitionCount = if (nextScene != null) minOf(TRANSITION_FRAMES, totalSceneFrames / 3) else 0
+                    val bodyFrames = (totalSceneFrames - transitionCount).coerceAtLeast(1)
+
+                    onProgress(
+                        0.10f + 0.80f * ((idx + 1).toFloat() / totalSteps.toFloat()),
+                        "Rendering frame ${idx + 1}/${scenes.size} (${scene.transitionMode().displayName}): ${scene.sceneTitle}"
+                    )
+
+                    // Main scene body with smooth eased camera motion
+                    for (f in 0 until bodyFrames) {
+                        val progress = f.toFloat() / totalSceneFrames.toFloat()
+                        val entryFade = if (idx == 0 && f < 12) smoothStep(f / 12f) else 1f
                         renderFrame { canvas ->
-                            drawSceneFrame(
+                            drawSceneLayer(
                                 canvas = canvas,
                                 width = width,
                                 height = height,
                                 scene = scene,
-                                bitmap = bitmap,
+                                bitmap = currentBitmap,
                                 progress = progress,
-                                colorGrade = colorGrade
+                                colorGrade = colorGrade,
+                                alpha = (entryFade * 255).toInt()
                             )
+                            drawSceneOverlays(canvas, width, height, scene, (entryFade * 255).toInt())
                         }
                     }
-                } finally {
-                    bitmap?.recycle()
+
+                    // Smooth transition blending outgoing scene -> incoming nextScene
+                    if (nextScene != null && transitionCount > 0) {
+                        val transitionMode = scene.transitionMode()
+                        for (tf in 0 until transitionCount) {
+                            val rawT = (tf + 1).toFloat() / (transitionCount + 1).toFloat()
+                            val easedT = smoothStep(rawT)
+                            val outProgress = (bodyFrames + tf).toFloat() / totalSceneFrames.toFloat()
+                            val inProgress = (tf.toFloat() / (fps * 6f)).coerceIn(0f, 0.15f)
+                            renderFrame { canvas ->
+                                drawTransitionFrame(
+                                    canvas = canvas,
+                                    width = width,
+                                    height = height,
+                                    outScene = scene,
+                                    outBitmap = currentBitmap,
+                                    outProgress = outProgress,
+                                    inScene = nextScene,
+                                    inBitmap = nextBitmap,
+                                    inProgress = inProgress,
+                                    transitionMode = transitionMode,
+                                    t = easedT,
+                                    colorGrade = colorGrade
+                                )
+                            }
+                        }
+                    }
+
+                    // Recycle outgoing bitmap immediately and advance sliding window
+                    currentBitmap?.recycle()
+                    currentBitmap = nextBitmap
                 }
+            } finally {
+                currentBitmap?.recycle()
             }
 
-            // 3. Ending Credits & Verified Sources (3 seconds)
-            onProgress(0.94f, "Encoding sources & end credits...")
-            val outroFrames = fps * 3
+            // 3. Ending Credits & Verified Sources (3 seconds with smooth fade-in)
+            onProgress(0.95f, "Encoding verified sources & end credits...")
+            val outroFrames = fps * OUTRO_SECONDS
             for (f in 0 until outroFrames) {
+                val alpha = (smoothStep((f.toFloat() / (fps * 0.8f)).coerceIn(0f, 1f)) * 255).toInt()
                 renderFrame { canvas ->
-                    drawCreditsSlate(canvas, width, height, project)
+                    drawCreditsSlate(canvas, width, height, project, alpha)
                 }
             }
 
             drainEncoder(true)
-            onProgress(1f, "Documentary MP4 rendered successfully.")
+            onProgress(1f, "Full-length 24fps documentary MP4 rendered successfully.")
         } catch (e: Exception) {
             Log.e(TAG, "MP4 export failed", e)
             throw e
@@ -310,11 +370,274 @@ object DocumentaryExportEngine {
         }
     }
 
-    private fun loadSceneBitmap(path: String): Bitmap? {
+    private fun drawTransitionFrame(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        outScene: DocumentaryScene,
+        outBitmap: Bitmap?,
+        outProgress: Float,
+        inScene: DocumentaryScene,
+        inBitmap: Bitmap?,
+        inProgress: Float,
+        transitionMode: TransitionMode,
+        t: Float,
+        colorGrade: ColorGradePreset
+    ) {
+        canvas.drawColor(Color.parseColor("#0B0E14"))
+        val outAlpha = ((1f - t) * 255).toInt().coerceIn(0, 255)
+        val inAlpha = (t * 255).toInt().coerceIn(0, 255)
+
+        when (transitionMode) {
+            TransitionMode.CROSSFADE -> {
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255)
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, inAlpha)
+                if (t < 0.5f) {
+                    drawSceneOverlays(canvas, width, height, outScene, ((1f - t * 2f) * 255).toInt())
+                } else {
+                    drawSceneOverlays(canvas, width, height, inScene, (((t - 0.5f) * 2f) * 255).toInt())
+                }
+            }
+
+            TransitionMode.DIP_TO_BLACK -> {
+                if (t < 0.5f) {
+                    val alpha = ((1f - t * 2f) * 255).toInt().coerceIn(0, 255)
+                    drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, alpha)
+                    drawSceneOverlays(canvas, width, height, outScene, alpha)
+                } else {
+                    val alpha = (((t - 0.5f) * 2f) * 255).toInt().coerceIn(0, 255)
+                    drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, alpha)
+                    drawSceneOverlays(canvas, width, height, inScene, alpha)
+                }
+            }
+
+            TransitionMode.KEN_BURNS_PUSH -> {
+                val shift = width * t
+                canvas.save()
+                canvas.translate(-shift * 0.35f, 0f)
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, outAlpha)
+                canvas.restore()
+
+                canvas.save()
+                canvas.translate((width - shift) * 0.35f, 0f)
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, inAlpha)
+                canvas.restore()
+
+                val activeScene = if (t < 0.5f) outScene else inScene
+                val overlayAlpha = if (t < 0.5f) ((1f - t * 2f) * 255).toInt() else (((t - 0.5f) * 2f) * 255).toInt()
+                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha)
+            }
+
+            TransitionMode.MAP_WIPE -> {
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255)
+                val wipeX = width * t
+                canvas.save()
+                canvas.clipRect(0f, 0f, wipeX, height.toFloat())
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, 255)
+                canvas.restore()
+
+                // Subtle golden editorial edge shimmer along wipe seam
+                val seamPaint = Paint().apply {
+                    shader = LinearGradient(
+                        wipeX - 24f, 0f, wipeX + 8f, 0f,
+                        Color.TRANSPARENT, Color.argb(140, 229, 169, 60),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(wipeX - 24f, 0f, wipeX + 8f, height.toFloat(), seamPaint)
+                val activeScene = if (t < 0.5f) outScene else inScene
+                val overlayAlpha = if (t < 0.5f) ((1f - t * 2f) * 255).toInt() else (((t - 0.5f) * 2f) * 255).toInt()
+                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha)
+            }
+
+            TransitionMode.IRIS_DISSOLVE -> {
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255)
+                val maxRadius = hypot(width / 2.0, height / 2.0).toFloat() * 1.15f
+                val path = Path().apply {
+                    addCircle(width / 2f, height / 2f, maxRadius * t, Path.Direction.CW)
+                }
+                canvas.save()
+                canvas.clipPath(path)
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, (inAlpha.coerceAtLeast(180)))
+                canvas.restore()
+                val activeScene = if (t < 0.5f) outScene else inScene
+                val overlayAlpha = if (t < 0.5f) ((1f - t * 2f) * 255).toInt() else (((t - 0.5f) * 2f) * 255).toInt()
+                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha)
+            }
+        }
+    }
+
+    private fun drawSceneLayer(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        scene: DocumentaryScene,
+        bitmap: Bitmap?,
+        progress: Float,
+        colorGrade: ColorGradePreset,
+        alpha: Int
+    ) {
+        val clampedAlpha = alpha.coerceIn(0, 255)
+        if (clampedAlpha == 0) return
+
+        val eased = smoothStep(progress.coerceIn(0f, 1f))
+        if (bitmap != null && !bitmap.isRecycled) {
+            val motion = scene.cameraMotion()
+            val scale = when (motion) {
+                CameraMotion.ZOOM_IN -> 1.0f + 0.11f * eased
+                CameraMotion.ZOOM_OUT -> 1.11f - 0.10f * eased
+                CameraMotion.PAN_LEFT, CameraMotion.PAN_RIGHT -> 1.12f
+                CameraMotion.DRIFT_UP -> 1.10f
+                CameraMotion.STATIC_FOCUS -> 1.02f + 0.03f * eased
+            }
+            val bmpRatio = bitmap.width.toFloat() / bitmap.height.toFloat()
+            val canvasRatio = width.toFloat() / height.toFloat()
+
+            val drawW: Float
+            val drawH: Float
+            if (bmpRatio > canvasRatio) {
+                drawH = height * scale
+                drawW = drawH * bmpRatio
+            } else {
+                drawW = width * scale
+                drawH = drawW / bmpRatio
+            }
+
+            val panXFactor = when (motion) {
+                CameraMotion.PAN_LEFT -> 0.72f - 0.44f * eased
+                CameraMotion.PAN_RIGHT -> 0.28f + 0.44f * eased
+                CameraMotion.ZOOM_IN -> 0.46f + 0.08f * eased
+                CameraMotion.ZOOM_OUT -> 0.54f - 0.08f * eased
+                else -> 0.50f
+            }
+            val panYFactor = when (motion) {
+                CameraMotion.DRIFT_UP -> 0.68f - 0.36f * eased
+                else -> 0.50f
+            }
+
+            val panX = (width - drawW) * panXFactor
+            val panY = (height - drawH) * panYFactor
+
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                this.alpha = clampedAlpha
+                colorFilter = ColorMatrixColorFilter(ColorMatrix(colorGrade.matrixValues))
+            }
+            canvas.drawBitmap(
+                bitmap,
+                Rect(0, 0, bitmap.width, bitmap.height),
+                RectF(panX, panY, panX + drawW, panY + drawH),
+                paint
+            )
+        } else {
+            val fallbackPaint = Paint().apply {
+                this.alpha = clampedAlpha
+                shader = LinearGradient(
+                    0f, 0f, width.toFloat(), height.toFloat(),
+                    Color.parseColor("#141923"), Color.parseColor("#241C11"),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fallbackPaint)
+        }
+    }
+
+    private fun drawSceneOverlays(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        scene: DocumentaryScene,
+        alpha: Int
+    ) {
+        val clampedAlpha = alpha.coerceIn(0, 255)
+        if (clampedAlpha < 8) return
+        val factor = clampedAlpha / 255f
+
+        // Top & bottom cinema vignette gradients
+        val topShade = Paint().apply {
+            shader = LinearGradient(
+                0f, 0f, 0f, height * 0.24f,
+                Color.argb((190 * factor).toInt(), 8, 10, 14), Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, width.toFloat(), height * 0.24f, topShade)
+
+        val bottomShade = Paint().apply {
+            shader = LinearGradient(
+                0f, height * 0.58f, 0f, height.toFloat(),
+                Color.TRANSPARENT, Color.argb((230 * factor).toInt(), 8, 10, 14),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, height * 0.58f, width.toFloat(), height.toFloat(), bottomShade)
+
+        // Chapter & Date/Location Header
+        val pad = width * 0.045f
+        val chapterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#E5A93C")
+            this.alpha = clampedAlpha
+            textSize = height * 0.032f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        canvas.drawText(scene.chapterTitle.uppercase(Locale.US), pad, height * 0.08f, chapterPaint)
+
+        val locDate = listOf(scene.dateLabel, scene.locationLabel).filter { it.isNotBlank() }.joinToString("  •  ")
+        if (locDate.isNotBlank()) {
+            val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#F4EFE6")
+                this.alpha = clampedAlpha
+                textSize = height * 0.028f
+            }
+            canvas.drawText(locDate, pad, height * 0.13f, metaPaint)
+        }
+
+        // Reconstruction Disclosure Badge (top right)
+        if (scene.reconstructionLabeled) {
+            val badgeText = if (scene.factStatus == "DISPUTED") "HISTORICAL RECONSTRUCTION • DISPUTED" else "AI HISTORICAL RECONSTRUCTION"
+            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#F6CB73")
+                this.alpha = clampedAlpha
+                textSize = height * 0.024f
+                textAlign = Paint.Align.RIGHT
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            }
+            canvas.drawText(badgeText, width - pad, height * 0.08f, badgePaint)
+        }
+
+        // Burned-in Subtitles (bottom)
+        val subtitleText = scene.subtitleCue.ifBlank { scene.narrationText }.take(180)
+        val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            this.alpha = clampedAlpha
+            textSize = height * 0.038f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setShadowLayer(4f, 0f, 2f, Color.argb(clampedAlpha, 0, 0, 0))
+        }
+        drawCenteredMultiline(canvas, subtitleText, subPaint, width, height * 0.78f, (width * 0.88f).toInt())
+    }
+
+    private fun loadSampledBitmap(path: String, reqWidth: Int, reqHeight: Int): Bitmap? {
         if (path.isBlank()) return null
         val file = File(path)
         if (!file.exists()) return null
-        return BitmapFactory.decodeFile(file.absolutePath)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sampleSize = 1
+        while (bounds.outWidth / (sampleSize * 2) >= reqWidth && bounds.outHeight / (sampleSize * 2) >= reqHeight) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
+    }
+
+    private fun smoothStep(x: Float): Float {
+        val c = x.coerceIn(0f, 1f)
+        return c * c * (3f - 2f * c)
     }
 
     private fun drawOpeningSlate(
@@ -366,123 +689,17 @@ object DocumentaryExportEngine {
         drawCenteredMultiline(canvas, subtitle, subPaint, width, height * 0.72f, (width * 0.82f).toInt())
     }
 
-    private fun drawSceneFrame(
-        canvas: Canvas,
-        width: Int,
-        height: Int,
-        scene: DocumentaryScene,
-        bitmap: Bitmap?,
-        progress: Float,
-        colorGrade: ColorGradePreset
-    ) {
-        canvas.drawColor(Color.parseColor("#0B0E14"))
-
-        if (bitmap != null) {
-            val scale = 1.0f + 0.08f * progress // Smooth Ken Burns zoom
-            val bmpRatio = bitmap.width.toFloat() / bitmap.height.toFloat()
-            val canvasRatio = width.toFloat() / height.toFloat()
-
-            val drawW: Float
-            val drawH: Float
-            if (bmpRatio > canvasRatio) {
-                drawH = height * scale
-                drawW = drawH * bmpRatio
-            } else {
-                drawW = width * scale
-                drawH = drawW / bmpRatio
-            }
-            val panX = (width - drawW) * (0.35f + 0.30f * progress)
-            val panY = (height - drawH) * 0.5f
-
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = ColorMatrixColorFilter(ColorMatrix(colorGrade.matrixValues))
-            }
-            canvas.drawBitmap(
-                bitmap,
-                Rect(0, 0, bitmap.width, bitmap.height),
-                RectF(panX, panY, panX + drawW, panY + drawH),
-                paint
-            )
-        } else {
-            val fallbackPaint = Paint().apply {
-                shader = LinearGradient(
-                    0f, 0f, width.toFloat(), height.toFloat(),
-                    Color.parseColor("#141923"), Color.parseColor("#241C11"),
-                    Shader.TileMode.CLAMP
-                )
-            }
-            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fallbackPaint)
-        }
-
-        // Top & bottom cinema vignette gradients
-        val topShade = Paint().apply {
-            shader = LinearGradient(
-                0f, 0f, 0f, height * 0.24f,
-                Color.argb(190, 8, 10, 14), Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, 0f, width.toFloat(), height * 0.24f, topShade)
-
-        val bottomShade = Paint().apply {
-            shader = LinearGradient(
-                0f, height * 0.58f, 0f, height.toFloat(),
-                Color.TRANSPARENT, Color.argb(230, 8, 10, 14),
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, height * 0.58f, width.toFloat(), height.toFloat(), bottomShade)
-
-        // Chapter & Date/Location Header
-        val pad = width * 0.045f
-        val chapterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E5A93C")
-            textSize = height * 0.032f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        }
-        canvas.drawText(scene.chapterTitle.uppercase(Locale.US), pad, height * 0.08f, chapterPaint)
-
-        val locDate = listOf(scene.dateLabel, scene.locationLabel).filter { it.isNotBlank() }.joinToString("  •  ")
-        if (locDate.isNotBlank()) {
-            val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#F4EFE6")
-                textSize = height * 0.028f
-            }
-            canvas.drawText(locDate, pad, height * 0.13f, metaPaint)
-        }
-
-        // Reconstruction Disclosure Badge (top right)
-        if (scene.reconstructionLabeled) {
-            val badgeText = if (scene.factStatus == "DISPUTED") "HISTORICAL RECONSTRUCTION • DISPUTED" else "AI HISTORICAL RECONSTRUCTION"
-            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#F6CB73")
-                textSize = height * 0.024f
-                textAlign = Paint.Align.RIGHT
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            }
-            canvas.drawText(badgeText, width - pad, height * 0.08f, badgePaint)
-        }
-
-        // Burned-in Subtitles (bottom)
-        val subtitleText = scene.subtitleCue.ifBlank { scene.narrationText }.take(180)
-        val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = height * 0.038f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setShadowLayer(4f, 0f, 2f, Color.BLACK)
-        }
-        drawCenteredMultiline(canvas, subtitleText, subPaint, width, height * 0.78f, (width * 0.88f).toInt())
-    }
-
     private fun drawCreditsSlate(
         canvas: Canvas,
         width: Int,
         height: Int,
-        project: DocumentaryProject
+        project: DocumentaryProject,
+        alpha: Int
     ) {
         canvas.drawColor(Color.parseColor("#0B0E14"))
         val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E5A93C")
+            this.alpha = alpha
             textSize = height * 0.044f
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
@@ -491,6 +708,7 @@ object DocumentaryExportEngine {
 
         val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E6DFD3")
+            this.alpha = alpha
             textSize = height * 0.030f
             typeface = Typeface.SANS_SERIF
         }
@@ -501,6 +719,7 @@ object DocumentaryExportEngine {
 
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#8C96AA")
+            this.alpha = alpha
             textSize = height * 0.025f
             textAlign = Paint.Align.CENTER
         }

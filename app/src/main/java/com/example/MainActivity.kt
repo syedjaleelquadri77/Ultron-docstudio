@@ -140,6 +140,7 @@ private fun AuthenticatedStudioShell(
     val activeScenes by viewModel.activeScenes.collectAsStateWithLifecycle()
     val draft by viewModel.draft.collectAsStateWithLifecycle()
     val productionProgress by viewModel.productionProgress.collectAsStateWithLifecycle()
+    val storyboardCreatorState by viewModel.storyboardCreatorState.collectAsStateWithLifecycle()
     val busySceneIds by viewModel.busySceneIds.collectAsStateWithLifecycle()
     val sceneErrors by viewModel.sceneErrors.collectAsStateWithLifecycle()
     val qcRunning by viewModel.qcRunning.collectAsStateWithLifecycle()
@@ -161,6 +162,7 @@ private fun AuthenticatedStudioShell(
         DocumentaryWorkspaceScreen(
             project = activeProject,
             scenes = activeScenes,
+            storyboardCreatorState = storyboardCreatorState,
             busySceneIds = busySceneIds,
             sceneErrors = sceneErrors,
             qcRunning = qcRunning,
@@ -170,6 +172,17 @@ private fun AuthenticatedStudioShell(
                 viewModel.updateActiveProjectSettings(grade, sound, narration)
             },
             onExportDocumentary = { viewModel.exportDocumentary(context) },
+            onBuildStoryboardFromScript = { script, frameCount, transition, autoRender ->
+                viewModel.buildStoryboardFromScript(context, script, frameCount, transition, autoRender)
+            },
+            onGenerateMissingFrames = { viewModel.generateAllMissingFrames(context) },
+            onCancelStoryboardCreator = { viewModel.cancelStoryboardCreator() },
+            onDismissStoryboardError = { viewModel.dismissStoryboardCreatorError() },
+            onUpdateTransitionAndMotion = { scene, transition, motion ->
+                viewModel.updateSceneTransitionAndMotion(scene, transition, motion)
+            },
+            onMoveScene = { idx, delta -> viewModel.moveSceneOrder(idx, delta) },
+            onDeleteScene = { scene -> viewModel.deleteSceneFrame(context, scene) },
             onRegenerateVisual = { scene -> viewModel.regenerateSceneVisual(context, scene) },
             onReviseWithAi = { scene, note, regen -> viewModel.reviseSceneWithAi(context, scene, note, regen) },
             onSaveManualEdit = { scene, title, narration, prompt, date, loc, rec ->
