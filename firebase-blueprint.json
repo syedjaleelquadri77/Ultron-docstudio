@@ -1,0 +1,264 @@
+{
+  "entities": {
+    "DocumentaryProject": {
+      "title": "DocumentaryProject",
+      "description": "A complete AI documentary production project owned by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the project owner."
+        },
+        "title": {
+          "type": "string",
+          "description": "Documentary title."
+        },
+        "topic": {
+          "type": "string",
+          "description": "User-supplied documentary topic or research brief."
+        },
+        "category": {
+          "type": "string",
+          "description": "Documentary category template identifier."
+        },
+        "narrationPreset": {
+          "type": "string",
+          "description": "Selected multilingual or cinematic narrator voice preset."
+        },
+        "durationMinutes": {
+          "type": "integer",
+          "description": "Target documentary runtime in minutes (1 to 120)."
+        },
+        "outputFormat": {
+          "type": "string",
+          "description": "Target aspect ratio format (YOUTUBE_16_9, SHORTS_9_16, SQUARE_1_1)."
+        },
+        "ultraHdEnabled": {
+          "type": "boolean",
+          "description": "Whether 4K UHD export mode is enabled."
+        },
+        "colorGrade": {
+          "type": "string",
+          "description": "Color grading LUT preset."
+        },
+        "soundscape": {
+          "type": "string",
+          "description": "Background musical score and ambient sound design profile."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["DRAFT", "PRODUCING", "READY", "FAILED"],
+          "description": "Production workflow status."
+        },
+        "logline": {
+          "type": "string",
+          "description": "Concise cinematic logline summarizing the documentary."
+        },
+        "historicalPeriod": {
+          "type": "string",
+          "description": "Primary historical era and geographical scope."
+        },
+        "userTranscript": {
+          "type": "string",
+          "description": "Optional user-supplied transcript or source notes."
+        },
+        "chapters": {
+          "type": "array",
+          "description": "Ordered list of customizable documentary chapters."
+        },
+        "researchSummary": {
+          "type": "string",
+          "description": "Verified historical research synthesis."
+        },
+        "establishedFacts": {
+          "type": "array",
+          "description": "List of verified consensus historical facts."
+        },
+        "disputedAccounts": {
+          "type": "array",
+          "description": "List of disputed accounts or scholarly debates."
+        },
+        "pronunciationGuide": {
+          "type": "array",
+          "description": "Phonetic pronunciation entries for historical names and places."
+        },
+        "sources": {
+          "type": "array",
+          "description": "Cited historical sources and bibliographic references."
+        },
+        "timelineEvents": {
+          "type": "array",
+          "description": "Chronological timeline milestones for animated map and timeline overlays."
+        },
+        "qcScore": {
+          "type": "integer",
+          "description": "Documentary Quality Control score from 0 to 100."
+        },
+        "qcSummary": {
+          "type": "string",
+          "description": "Summary of automated pre-render quality control findings."
+        },
+        "qcChecks": {
+          "type": "array",
+          "description": "Detailed list of automated quality control check items."
+        },
+        "sceneCount": {
+          "type": "integer",
+          "description": "Number of generated storyboard scenes."
+        },
+        "exportedVideoPath": {
+          "type": "string",
+          "description": "Device-local file path to the rendered MP4 export if generated."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() upon creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() upon modification."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "topic",
+        "category",
+        "narrationPreset",
+        "durationMinutes",
+        "outputFormat",
+        "ultraHdEnabled",
+        "colorGrade",
+        "soundscape",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DocumentaryScene": {
+      "title": "DocumentaryScene",
+      "description": "A single storyboard scene belonging to a documentary project.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "docId": {
+          "type": "string",
+          "description": "Parent documentary project document ID."
+        },
+        "orderIndex": {
+          "type": "integer",
+          "description": "Zero-based sequential scene index."
+        },
+        "chapterTitle": {
+          "type": "string",
+          "description": "Documentary chapter this scene belongs to."
+        },
+        "sceneTitle": {
+          "type": "string",
+          "description": "Editorial title for the scene."
+        },
+        "visualStyle": {
+          "type": "string",
+          "description": "Historical visual generation style preset."
+        },
+        "narrationText": {
+          "type": "string",
+          "description": "Scripted voiceover narration for this scene."
+        },
+        "visualPrompt": {
+          "type": "string",
+          "description": "Historically accurate image generation direction."
+        },
+        "durationSeconds": {
+          "type": "integer",
+          "description": "Target scene duration in seconds."
+        },
+        "reconstructionLabeled": {
+          "type": "boolean",
+          "description": "Whether the scene displays an explicit reconstruction/dramatization label."
+        },
+        "factStatus": {
+          "type": "string",
+          "enum": ["ESTABLISHED", "DISPUTED", "RECONSTRUCTION"],
+          "description": "Epistemic classification for on-screen verification badge."
+        },
+        "dateLabel": {
+          "type": "string",
+          "description": "On-screen historical date overlay."
+        },
+        "locationLabel": {
+          "type": "string",
+          "description": "On-screen geographical location label."
+        },
+        "keyFigures": {
+          "type": "string",
+          "description": "Key historical figures featured in the scene."
+        },
+        "subtitleCue": {
+          "type": "string",
+          "description": "Synchronized caption text."
+        },
+        "soundCue": {
+          "type": "string",
+          "description": "Sound design and musical cue notes."
+        },
+        "transitionStyle": {
+          "type": "string",
+          "description": "Editing transition effect into this scene."
+        },
+        "citationRef": {
+          "type": "string",
+          "description": "Source citation linked to factual claims in this scene."
+        },
+        "disputedNote": {
+          "type": "string",
+          "description": "Optional note highlighting disputed historical accounts."
+        },
+        "localImagePath": {
+          "type": "string",
+          "description": "Device-local file path to the generated historical visual PNG."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "docId",
+        "orderIndex",
+        "chapterTitle",
+        "sceneTitle",
+        "visualStyle",
+        "narrationText",
+        "visualPrompt",
+        "durationSeconds",
+        "reconstructionLabeled",
+        "factStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/documentaries/{docId}": {
+      "schema": { "$ref": "#/entities/DocumentaryProject" },
+      "description": "User-owned documentary studio projects."
+    },
+    "/users/{userId}/documentaries/{docId}/scenes/{sceneId}": {
+      "schema": { "$ref": "#/entities/DocumentaryScene" },
+      "description": "Ordered storyboard scenes for a specific documentary project."
+    }
+  }
+}

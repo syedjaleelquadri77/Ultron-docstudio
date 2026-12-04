@@ -1,0 +1,6 @@
+{
+  "name": "Ultron DocStudio",
+  "description": "AI documentary production studio that researches historical and educational topics, verifies facts, scripts and storyboards scenes, generates period visuals and multilingual narration, runs quality control, and exports edited documentaries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

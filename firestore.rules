@@ -1,0 +1,199 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED PRIMITIVES ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalStringList(data, key, maxItems) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is string)
+      );
+    }
+
+    function isOptionalMapList(data, key, maxItems) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is map)
+      );
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidDocumentary(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 500 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+             data.narrationPreset is string && data.narrationPreset.size() >= 1 && data.narrationPreset.size() <= 60 &&
+             data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 120 &&
+             data.outputFormat in ['YOUTUBE_16_9', 'SHORTS_9_16', 'SQUARE_1_1'] &&
+             data.ultraHdEnabled is bool &&
+             data.colorGrade is string && data.colorGrade.size() >= 1 && data.colorGrade.size() <= 40 &&
+             data.soundscape is string && data.soundscape.size() >= 1 && data.soundscape.size() <= 40 &&
+             data.status in ['DRAFT', 'PRODUCING', 'READY', 'FAILED'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             isOptionalString(data, 'logline', 600) &&
+             isOptionalString(data, 'historicalPeriod', 200) &&
+             isOptionalString(data, 'userTranscript', 20000) &&
+             isOptionalStringList(data, 'chapters', 16) &&
+             isOptionalString(data, 'researchSummary', 6000) &&
+             isOptionalStringList(data, 'establishedFacts', 40) &&
+             isOptionalStringList(data, 'disputedAccounts', 40) &&
+             isOptionalStringList(data, 'pronunciationGuide', 40) &&
+             isOptionalMapList(data, 'sources', 40) &&
+             isOptionalMapList(data, 'timelineEvents', 40) &&
+             (!('qcScore' in data) || (data.qcScore is int && data.qcScore >= 0 && data.qcScore <= 100)) &&
+             isOptionalString(data, 'qcSummary', 2000) &&
+             isOptionalMapList(data, 'qcChecks', 20) &&
+             (!('sceneCount' in data) || (data.sceneCount is int && data.sceneCount >= 0 && data.sceneCount <= 60)) &&
+             isOptionalString(data, 'exportedVideoPath', 500);
+    }
+
+    function isValidScene(data, userId, docId) {
+      return data.userId is string && data.userId == userId &&
+             data.docId is string && data.docId == docId &&
+             data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 100 &&
+             data.chapterTitle is string && data.chapterTitle.size() >= 1 && data.chapterTitle.size() <= 160 &&
+             data.sceneTitle is string && data.sceneTitle.size() >= 1 && data.sceneTitle.size() <= 200 &&
+             data.visualStyle is string && data.visualStyle.size() >= 1 && data.visualStyle.size() <= 60 &&
+             data.narrationText is string && data.narrationText.size() <= 5000 &&
+             data.visualPrompt is string && data.visualPrompt.size() <= 2000 &&
+             data.durationSeconds is int && data.durationSeconds >= 3 && data.durationSeconds <= 300 &&
+             data.reconstructionLabeled is bool &&
+             data.factStatus in ['ESTABLISHED', 'DISPUTED', 'RECONSTRUCTION'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             isOptionalString(data, 'dateLabel', 100) &&
+             isOptionalString(data, 'locationLabel', 160) &&
+             isOptionalString(data, 'keyFigures', 300) &&
+             isOptionalString(data, 'subtitleCue', 5000) &&
+             isOptionalString(data, 'soundCue', 300) &&
+             isOptionalString(data, 'transitionStyle', 60) &&
+             isOptionalString(data, 'citationRef', 400) &&
+             isOptionalString(data, 'disputedNote', 600) &&
+             isOptionalString(data, 'localImagePath', 500);
+    }
+
+    // --- USER-SCOPED DOCUMENTARY PROJECTS ---
+    match /users/{userId}/documentaries/{docId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(docId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(docId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'title', 'topic', 'category', 'narrationPreset',
+                         'durationMinutes', 'outputFormat', 'ultraHdEnabled',
+                         'colorGrade', 'soundscape', 'status', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'topic', 'category', 'narrationPreset',
+                         'durationMinutes', 'outputFormat', 'ultraHdEnabled',
+                         'colorGrade', 'soundscape', 'status', 'logline', 'historicalPeriod',
+                         'userTranscript', 'chapters', 'researchSummary', 'establishedFacts',
+                         'disputedAccounts', 'pronunciationGuide', 'sources', 'timelineEvents',
+                         'qcScore', 'qcSummary', 'qcChecks', 'sceneCount', 'exportedVideoPath',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidDocumentary(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(docId) &&
+                       isValidDocumentary(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action: Update production metadata, research, script, or QC audit
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'topic', 'category', 'narrationPreset', 'durationMinutes',
+                           'outputFormat', 'ultraHdEnabled', 'colorGrade', 'soundscape',
+                           'status', 'logline', 'historicalPeriod', 'userTranscript', 'chapters',
+                           'researchSummary', 'establishedFacts', 'disputedAccounts',
+                           'pronunciationGuide', 'sources', 'timelineEvents', 'qcScore',
+                           'qcSummary', 'qcChecks', 'sceneCount', 'exportedVideoPath', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isOwner(userId) && isValidId(docId);
+
+      // --- SCENES SUBCOLLECTION ---
+      match /scenes/{sceneId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(docId) && isValidId(sceneId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(docId) &&
+                         isValidId(sceneId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'docId', 'orderIndex', 'chapterTitle', 'sceneTitle',
+                           'visualStyle', 'narrationText', 'visualPrompt', 'durationSeconds',
+                           'reconstructionLabeled', 'factStatus', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'docId', 'orderIndex', 'chapterTitle', 'sceneTitle',
+                           'visualStyle', 'narrationText', 'visualPrompt', 'durationSeconds',
+                           'reconstructionLabeled', 'factStatus', 'dateLabel', 'locationLabel',
+                           'keyFigures', 'subtitleCue', 'soundCue', 'transitionStyle',
+                           'citationRef', 'disputedNote', 'localImagePath', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidScene(incoming(), userId, docId) &&
+                         exists(/databases/$(database)/documents/users/$(userId)/documentaries/$(docId));
+
+        allow update: if isOwner(userId) &&
+                         isValidId(docId) &&
+                         isValidId(sceneId) &&
+                         isValidScene(incoming(), userId, docId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().docId == existing().docId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Scene-level revision or generated visual attachment
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'orderIndex', 'chapterTitle', 'sceneTitle', 'visualStyle',
+                             'narrationText', 'visualPrompt', 'durationSeconds',
+                             'reconstructionLabeled', 'factStatus', 'dateLabel', 'locationLabel',
+                             'keyFigures', 'subtitleCue', 'soundCue', 'transitionStyle',
+                             'citationRef', 'disputedNote', 'localImagePath', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(docId) && isValidId(sceneId);
+      }
+    }
+  }
+}
