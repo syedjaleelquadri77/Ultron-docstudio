@@ -3,6 +3,7 @@ package com.example.ui.workspace
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.border
@@ -25,10 +26,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,9 +46,11 @@ import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -58,7 +63,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.media.DocumentaryAudioEngine
 import com.example.media.DocumentaryExportEngine
+import com.example.media.SceneImageEditSpec
+import com.example.media.VideoStitchOptions
 import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryProject
@@ -83,6 +91,9 @@ fun DocumentaryWorkspaceScreen(
     onBack: () -> Unit,
     onUpdateSettings: (ColorGradePreset?, SoundscapePreset?, NarrationPreset?) -> Unit,
     onExportDocumentary: () -> Unit,
+    onStitchFinalVideo: (List<DocumentaryScene>, VideoStitchOptions) -> Unit,
+    onUpdateSceneDuration: (DocumentaryScene, Int) -> Unit,
+    onApplyTransitionToAll: (TransitionMode) -> Unit,
     onBuildStoryboardFromScript: (String, Int, TransitionMode?, Boolean) -> Unit,
     onGenerateMissingFrames: () -> Unit,
     onCancelStoryboardCreator: () -> Unit,
@@ -91,6 +102,7 @@ fun DocumentaryWorkspaceScreen(
     onMoveScene: (Int, Int) -> Unit,
     onDeleteScene: (DocumentaryScene) -> Unit,
     onRegenerateVisual: (DocumentaryScene) -> Unit,
+    onSaveCustomSceneImage: (DocumentaryScene, Uri?, String?, SceneImageEditSpec, Boolean, () -> Unit) -> Unit,
     onReviseWithAi: (DocumentaryScene, String, Boolean) -> Unit,
     onSaveManualEdit: (DocumentaryScene, String, String, String, String, String, Boolean) -> Unit,
     onRerunQcAudit: () -> Unit
@@ -98,7 +110,7 @@ fun DocumentaryWorkspaceScreen(
     BackHandler(onBack = onBack)
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Cinema & Export", "Storyboard (${scenes.size})", "Research & Sources", "Quality Control")
+    val tabs = listOf("Cinema Preview", "Storyboard (${scenes.size})", "Research & Sources", "Quality Control", "Final Video")
 
     Scaffold(
         topBar = {
@@ -177,7 +189,8 @@ fun DocumentaryWorkspaceScreen(
                             scenes = scenes,
                             exportState = exportState,
                             onUpdateSettings = onUpdateSettings,
-                            onExportDocumentary = onExportDocumentary
+                            onExportDocumentary = onExportDocumentary,
+                            onOpenFinalVideoTab = { selectedTab = 4 }
                         )
                         1 -> StoryboardTabContent(
                             project = project,
@@ -193,6 +206,7 @@ fun DocumentaryWorkspaceScreen(
                             onMoveScene = onMoveScene,
                             onDeleteScene = onDeleteScene,
                             onRegenerateVisual = onRegenerateVisual,
+                            onSaveCustomSceneImage = onSaveCustomSceneImage,
                             onReviseWithAi = onReviseWithAi,
                             onSaveManualEdit = onSaveManualEdit
                         )
@@ -201,6 +215,16 @@ fun DocumentaryWorkspaceScreen(
                             project = project,
                             qcRunning = qcRunning,
                             onRerunAudit = onRerunQcAudit
+                        )
+                        4 -> FinalVideoAssemblyTab(
+                            project = project,
+                            scenes = scenes,
+                            exportState = exportState,
+                            onMoveScene = onMoveScene,
+                            onUpdateSceneDuration = onUpdateSceneDuration,
+                            onUpdateTransitionAndMotion = onUpdateTransitionAndMotion,
+                            onApplyTransitionToAll = onApplyTransitionToAll,
+                            onStitchFinalVideo = onStitchFinalVideo
                         )
                     }
                 }
@@ -215,9 +239,14 @@ private fun CinemaAndExportTab(
     scenes: List<DocumentaryScene>,
     exportState: ExportUiState,
     onUpdateSettings: (ColorGradePreset?, SoundscapePreset?, NarrationPreset?) -> Unit,
-    onExportDocumentary: () -> Unit
+    onExportDocumentary: () -> Unit,
+    onOpenFinalVideoTab: () -> Unit
 ) {
     val context = LocalContext.current
+    val voiceAudition = remember(context) { DocumentaryAudioEngine(context) }
+    DisposableEffect(voiceAudition) {
+        onDispose { voiceAudition.release() }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -262,7 +291,21 @@ private fun CinemaAndExportTab(
                     }
 
                     Spacer(Modifier.height(8.dp))
-                    Text("Narration Voice Preset", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Narration Voice Preset (Free Hindi & English Male)", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        TextButton(
+                            onClick = { voiceAudition.auditionVoice(project.narrationEnum()) },
+                            modifier = Modifier.testTag("workspace_audition_voice_button")
+                        ) {
+                            Icon(Icons.Filled.VolumeUp, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Test Voice", maxLines = 1, softWrap = false)
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -338,20 +381,33 @@ private fun CinemaAndExportTab(
                         )
                     } else {
                         Button(
-                            onClick = onExportDocumentary,
+                            onClick = onOpenFinalVideoTab,
                             enabled = scenes.isNotEmpty(),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(52.dp)
-                                .testTag("render_export_mp4_button")
+                                .testTag("open_final_video_tab_button")
                         ) {
                             Icon(Icons.Filled.MovieCreation, null)
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "RENDER & EXPORT FINAL MP4 (${project.outputFormatEnum().ratioLabel})",
+                                text = "OPEN FINAL VIDEO CONNECTOR (${scenes.size} SCENES)",
                                 fontWeight = FontWeight.Bold
                             )
+                            Spacer(Modifier.width(6.dp))
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onExportDocumentary,
+                            enabled = scenes.isNotEmpty(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("render_export_mp4_button")
+                        ) {
+                            Text("Quick Stitch All Scenes (${project.outputFormatEnum().ratioLabel})")
                         }
                     }
 

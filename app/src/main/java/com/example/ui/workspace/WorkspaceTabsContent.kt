@@ -1,5 +1,9 @@
 package com.example.ui.workspace
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -70,6 +75,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.ai.DocumentaryAiService
+import com.example.media.SceneImageEditSpec
 import com.example.model.CameraMotion
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
@@ -82,6 +89,12 @@ import com.example.ui.theme.VerifiedContainer
 import com.example.ui.theme.VerifiedEmerald
 import com.example.viewmodel.StoryboardCreatorUiState
 import java.io.File
+
+private data class SceneImageEditorTarget(
+    val scene: DocumentaryScene,
+    val sourceUri: Uri?,
+    val sourceFilePath: String?
+)
 
 @Composable
 fun StoryboardTabContent(
@@ -98,12 +111,29 @@ fun StoryboardTabContent(
     onMoveScene: (Int, Int) -> Unit,
     onDeleteScene: (DocumentaryScene) -> Unit,
     onRegenerateVisual: (DocumentaryScene) -> Unit,
+    onSaveCustomSceneImage: (DocumentaryScene, Uri?, String?, SceneImageEditSpec, Boolean, () -> Unit) -> Unit,
     onReviseWithAi: (DocumentaryScene, String, Boolean) -> Unit,
     onSaveManualEdit: (DocumentaryScene, String, String, String, String, String, Boolean) -> Unit
 ) {
     var editingScene by remember { mutableStateOf<DocumentaryScene?>(null) }
     var transitionEditScene by remember { mutableStateOf<DocumentaryScene?>(null) }
+    var imageEditorTarget by remember { mutableStateOf<SceneImageEditorTarget?>(null) }
+    var pendingUploadScene by remember { mutableStateOf<DocumentaryScene?>(null) }
     var creatorExpanded by remember { mutableStateOf(false) }
+
+    val scenePhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val target = pendingUploadScene
+        pendingUploadScene = null
+        if (uri != null && target != null) {
+            imageEditorTarget = SceneImageEditorTarget(
+                scene = target,
+                sourceUri = uri,
+                sourceFilePath = null
+            )
+        }
+    }
 
     val defaultScript = remember(project.id, project.userTranscript, scenes.size) {
         project.userTranscript.ifBlank {
@@ -111,7 +141,9 @@ fun StoryboardTabContent(
         }
     }
     var scriptInput by remember(project.id) { mutableStateOf(defaultScript) }
-    var targetFrames by remember(project.id) { mutableIntStateOf(12) }
+    var targetFrames by remember(project.id, project.durationMinutes) {
+        mutableIntStateOf(DocumentaryAiService.computeTargetStoryboardPlan(project.durationMinutes, defaultScript).frameCount)
+    }
     var selectedTransition by remember(project.id) { mutableStateOf<TransitionMode?>(null) }
     var autoRenderAll by remember { mutableStateOf(true) }
 
@@ -119,7 +151,16 @@ fun StoryboardTabContent(
         scenes.count { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
     }
     val missingCount = (scenes.size - renderedCount).coerceAtLeast(0)
-    val totalVideoSeconds = remember(scenes) { scenes.sumOf { it.durationSeconds.coerceIn(5, 30) } }
+    val totalVideoSeconds = remember(scenes) { scenes.sumOf { it.durationSeconds.coerceIn(4, 240) } }
+    val formattedVideoDuration = remember(totalVideoSeconds) {
+        if (totalVideoSeconds >= 60) {
+            val mins = totalVideoSeconds / 60
+            val secs = totalVideoSeconds % 60
+            if (secs == 0) "~${mins}m Video" else "~${mins}m ${secs}s Video"
+        } else {
+            "~${totalVideoSeconds}s Video"
+        }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -155,7 +196,7 @@ fun StoryboardTabContent(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "${scenes.size} Unique Frames • $renderedCount Rendered • ~${totalVideoSeconds}s Video",
+                                text = "${scenes.size} Unique Frames • $renderedCount Rendered • $formattedVideoDuration",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -282,7 +323,7 @@ fun StoryboardTabContent(
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                listOf(8, 12, 16, 20, 24).forEach { count ->
+                                listOf(8, 12, 16, 20, 24, 28, 36).forEach { count ->
                                     FilterChip(
                                         selected = targetFrames == count,
                                         onClick = { targetFrames = count },
@@ -558,6 +599,52 @@ fun StoryboardTabContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
+                            onClick = {
+                                pendingUploadScene = scene
+                                scenePhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            enabled = !isBusy,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("upload_scene_image_button_${scene.orderIndex}")
+                        ) {
+                            Icon(Icons.Filled.AddPhotoAlternate, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Upload Photo", maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                imageEditorTarget = SceneImageEditorTarget(
+                                    scene = scene,
+                                    sourceUri = null,
+                                    sourceFilePath = imageFile?.absolutePath
+                                )
+                            },
+                            enabled = !isBusy,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("edit_scene_image_button_${scene.orderIndex}")
+                        ) {
+                            Icon(Icons.Filled.Tune, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (imageFile != null) "Edit Image" else "Image Studio",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
                             onClick = { editingScene = scene },
                             enabled = !isBusy,
                             shape = RoundedCornerShape(10.dp),
@@ -567,7 +654,7 @@ fun StoryboardTabContent(
                         ) {
                             Icon(Icons.Filled.Edit, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Revise Frame")
+                            Text("Revise Frame", maxLines = 1, softWrap = false)
                         }
                         Button(
                             onClick = { onRegenerateVisual(scene) },
@@ -579,7 +666,11 @@ fun StoryboardTabContent(
                         ) {
                             Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (imageFile == null) "Generate Frame" else "Regenerate")
+                            Text(
+                                text = if (imageFile == null) "Generate AI" else "Regenerate AI",
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
@@ -609,6 +700,28 @@ fun StoryboardTabContent(
             onSave = { transition, motion ->
                 onUpdateTransitionAndMotion(scene, transition, motion)
                 transitionEditScene = null
+            }
+        )
+    }
+
+    imageEditorTarget?.let { target ->
+        SceneImageEditorDialog(
+            scene = target.scene,
+            defaultFormat = project.outputFormatEnum(),
+            initialSourceUri = target.sourceUri,
+            initialSourceFilePath = target.sourceFilePath,
+            isSaving = target.scene.id in busySceneIds,
+            onDismiss = { imageEditorTarget = null },
+            onSave = { sourceUri, sourceFilePath, editSpec, keepRecLabel ->
+                onSaveCustomSceneImage(
+                    target.scene,
+                    sourceUri,
+                    sourceFilePath,
+                    editSpec,
+                    keepRecLabel
+                ) {
+                    imageEditorTarget = null
+                }
             }
         )
     }

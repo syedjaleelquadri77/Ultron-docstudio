@@ -116,6 +116,7 @@ fun CinemaPreviewPlayer(
                 text = currentScene.narrationText,
                 preset = project.narrationEnum(),
                 utteranceId = "scene_${project.id}_$safeIndex",
+                pronunciationGuide = project.pronunciationGuide,
                 onComplete = {
                     if (!advanced) {
                         advanced = true

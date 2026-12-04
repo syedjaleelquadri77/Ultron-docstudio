@@ -4,10 +4,12 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
 import com.example.model.NarrationPreset
 import com.example.model.SoundscapePreset
@@ -16,7 +18,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.Locale
+import java.util.UUID
+import kotlin.coroutines.resume
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -26,8 +33,170 @@ private data class PendingNarration(
     val text: String,
     val preset: NarrationPreset,
     val utteranceId: String,
+    val pronunciationGuide: List<String>,
     val onComplete: () -> Unit
 )
+
+/**
+ * Intelligent male-first neural voice selector for free Android / Google Speech Services TTS voices.
+ * Avoids female voices when a male preset is selected and ranks high-quality local/network voices.
+ */
+object TtsMaleVoiceSelector {
+
+    private val KNOWN_GOOGLE_MALE_CODES = setOf(
+        // Hindi (hi-IN) male neural voice IDs
+        "hi-in-x-hid", "hi-in-x-hie", "hi-in-x-cfn",
+        // Indian English (en-IN) male neural voice IDs
+        "en-in-x-end", "en-in-x-ene",
+        // British English (en-GB) male neural voice IDs
+        "en-gb-x-gbb", "en-gb-x-gbd", "en-gb-x-rjs",
+        // US English (en-US) male neural voice IDs
+        "en-us-x-iom", "en-us-x-tpd", "en-us-x-iob",
+        // Australian English (en-AU) male neural voice IDs
+        "en-au-x-aub", "en-au-x-aud",
+        // Arabic / Urdu male voice IDs
+        "ar-xa-x-ard", "ar-xa-x-arc", "ur-pk-x-urm"
+    )
+
+    private val KNOWN_GOOGLE_FEMALE_CODES = setOf(
+        "hi-in-x-hia", "hi-in-x-hic",
+        "en-in-x-ena", "en-in-x-enc",
+        "en-gb-x-gba", "en-gb-x-gbc", "en-gb-x-fis",
+        "en-us-x-sfg", "en-us-x-iog", "en-us-x-tpc", "en-us-x-tpf",
+        "en-au-x-aua", "en-au-x-auc"
+    )
+
+    fun selectBestVoice(engine: TextToSpeech, preset: NarrationPreset): Voice? {
+        val available = runCatching { engine.voices }.getOrNull().orEmpty()
+        if (available.isEmpty()) return null
+
+        val targetLocale = Locale.forLanguageTag(preset.languageTag)
+        val targetLang = targetLocale.language.lowercase(Locale.US)
+        val targetCountry = targetLocale.country.lowercase(Locale.US)
+
+        val sameLang = available.filter { v ->
+            v.locale?.language?.lowercase(Locale.US) == targetLang && !v.isNetworkConnectionRequired
+        }.ifEmpty {
+            available.filter { v -> v.locale?.language?.lowercase(Locale.US) == targetLang }
+        }
+        if (sameLang.isEmpty()) return null
+
+        return sameLang.maxByOrNull { voice ->
+            scoreVoice(voice, preset, targetCountry)
+        }
+    }
+
+    internal fun scoreVoiceNameForPreset(
+        voiceNameRaw: String,
+        voiceCountryRaw: String,
+        quality: Int,
+        requiresNetwork: Boolean,
+        preset: NarrationPreset
+    ): Int {
+        val name = voiceNameRaw.lowercase(Locale.US)
+        val country = voiceCountryRaw.lowercase(Locale.US)
+        val targetCountry = Locale.forLanguageTag(preset.languageTag).country.lowercase(Locale.US)
+        var score = 0
+
+        // 1. Exact preferred token match for this specific male persona (highest priority so each male voice sounds distinct)
+        preset.preferredVoiceTokens.forEachIndexed { idx, token ->
+            if (name.contains(token.lowercase(Locale.US))) {
+                score += (120 - idx * 20).coerceAtLeast(35)
+            }
+        }
+
+        // 2. Strict gender alignment (free male voices vs female voices)
+        val isKnownMale = KNOWN_GOOGLE_MALE_CODES.any { name.contains(it) } ||
+            name.contains("male") && !name.contains("female") ||
+            name.contains("_m_") || name.endsWith("-m")
+        val isKnownFemale = KNOWN_GOOGLE_FEMALE_CODES.any { name.contains(it) } ||
+            name.contains("female") || name.contains("_f_") || name.endsWith("-f")
+
+        if (preset.isMale) {
+            if (isKnownMale) score += 90
+            if (isKnownFemale) score -= 140
+        } else {
+            if (isKnownFemale) score += 90
+            if (isKnownMale) score -= 100
+        }
+
+        // 3. Regional accent match (e.g., en-IN vs en-GB vs en-US, hi-IN)
+        if (targetCountry.isNotBlank() && country == targetCountry) {
+            score += 35
+        }
+
+        // 4. Neural / high-quality voice preference & offline reliability
+        score += when {
+            quality >= Voice.QUALITY_VERY_HIGH -> 30
+            quality >= Voice.QUALITY_HIGH -> 20
+            quality >= Voice.QUALITY_NORMAL -> 10
+            else -> 0
+        }
+        if (!requiresNetwork) score += 18
+        if (name.contains("local")) score += 10
+        if (name.contains("network")) score += 6
+
+        return score
+    }
+
+    private fun scoreVoice(voice: Voice, preset: NarrationPreset, targetCountry: String): Int {
+        val features = runCatching { voice.features }.getOrNull().orEmpty()
+        var score = scoreVoiceNameForPreset(
+            voiceNameRaw = voice.name.orEmpty(),
+            voiceCountryRaw = voice.locale?.country.orEmpty(),
+            quality = voice.quality,
+            requiresNetwork = voice.isNetworkConnectionRequired,
+            preset = preset
+        )
+        if (preset.isMale && features.any { it.equals("male", ignoreCase = true) }) score += 80
+        if (preset.isMale && features.any { it.equals("female", ignoreCase = true) }) score -= 120
+        if (!preset.isMale && features.any { it.equals("female", ignoreCase = true) }) score += 80
+        if (targetCountry.isNotBlank() && voice.locale?.country.equals(targetCountry, ignoreCase = true)) {
+            score += 5
+        }
+        return score
+    }
+
+    fun applyVoiceAndTuning(engine: TextToSpeech, preset: NarrationPreset): Voice? {
+        val locale = Locale.forLanguageTag(preset.languageTag)
+        val bestVoice = selectBestVoice(engine, preset)
+        if (bestVoice != null) {
+            val voiceStatus = runCatching { engine.setVoice(bestVoice) }.getOrDefault(TextToSpeech.ERROR)
+            if (voiceStatus != TextToSpeech.SUCCESS) {
+                setLocaleWithFallback(engine, locale)
+            }
+        } else {
+            setLocaleWithFallback(engine, locale)
+        }
+
+        // If we got an actual native male voice, keep pitch closer to natural (calm & decent, never robotic).
+        // If only a default/unknown voice is present on a male preset, gently deepen pitch slightly.
+        val voiceName = bestVoice?.name?.lowercase(Locale.US).orEmpty()
+        val gotConfirmedMaleVoice = KNOWN_GOOGLE_MALE_CODES.any { voiceName.contains(it) } ||
+            (voiceName.contains("male") && !voiceName.contains("female"))
+        val tunedPitch = if (preset.isMale && !gotConfirmedMaleVoice) {
+            (preset.ttsPitch - 0.08f).coerceIn(0.72f, 0.92f)
+        } else {
+            preset.ttsPitch.coerceIn(0.75f, 1.15f)
+        }
+        engine.setPitch(tunedPitch)
+        engine.setSpeechRate(preset.ttsSpeechRate.coerceIn(0.75f, 1.08f))
+        return bestVoice
+    }
+
+    private fun setLocaleWithFallback(engine: TextToSpeech, locale: Locale) {
+        val result = engine.setLanguage(locale)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            if (locale.language.equals("en", ignoreCase = true)) {
+                engine.setLanguage(Locale.US)
+            } else if (locale.language.equals("hi", ignoreCase = true)) {
+                engine.setLanguage(Locale("hi", "IN"))
+            } else {
+                engine.setLanguage(Locale.US)
+            }
+        }
+    }
+}
 
 class DocumentaryAudioEngine(context: Context) {
 
@@ -54,6 +223,7 @@ class DocumentaryAudioEngine(context: Context) {
                             text = pending.text,
                             preset = pending.preset,
                             utteranceId = pending.utteranceId,
+                            pronunciationGuide = pending.pronunciationGuide,
                             onComplete = pending.onComplete
                         )
                     }
@@ -64,40 +234,85 @@ class DocumentaryAudioEngine(context: Context) {
         }
     }
 
+    fun auditionVoice(
+        preset: NarrationPreset,
+        onComplete: () -> Unit = {}
+    ) {
+        val sample = preset.auditionSample.ifBlank {
+            if (preset.languageName == "Hindi") {
+                "नमस्ते, मैं आपकी डॉक्यूमेंट्री के लिए एक शांत और स्पष्ट आवाज़ में कथावाचन कर रहा हूँ।"
+            } else {
+                "Hello, this is a calm, natural documentary voice narration preview."
+            }
+        }
+        speakSceneNarration(
+            text = sample,
+            preset = preset,
+            utteranceId = "audition_${preset.name}_${System.currentTimeMillis()}",
+            pronunciationGuide = emptyList(),
+            onComplete = onComplete
+        )
+    }
+
     fun speakSceneNarration(
         text: String,
         preset: NarrationPreset,
         utteranceId: String,
+        pronunciationGuide: List<String> = emptyList(),
         onComplete: () -> Unit
     ) {
         if (text.isBlank()) return
         val engine = tts ?: return
         if (!ttsReady) {
-            pendingNarration = PendingNarration(text, preset, utteranceId, onComplete)
+            pendingNarration = PendingNarration(text, preset, utteranceId, pronunciationGuide, onComplete)
             return
         }
         pendingNarration = null
         try {
-            val locale = Locale.forLanguageTag(preset.languageTag)
-            val result = engine.setLanguage(locale)
-            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                engine.setLanguage(Locale.US)
+            TtsMaleVoiceSelector.applyVoiceAndTuning(engine, preset)
+            val sentences = NarrationPronunciationNormalizer.splitIntoSmoothSentences(
+                rawText = text,
+                preset = preset,
+                pronunciationGuide = pronunciationGuide
+            )
+            if (sentences.isEmpty()) {
+                mainHandler.post { onComplete() }
+                return
             }
-            engine.setPitch(preset.ttsPitch)
-            engine.setSpeechRate(preset.ttsSpeechRate)
+
+            val finalChunkId = "${utteranceId}_final"
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) = Unit
                 override fun onDone(id: String?) {
-                    if (id == utteranceId) mainHandler.post { onComplete() }
+                    if (id == finalChunkId) mainHandler.post { onComplete() }
                 }
                 @Deprecated("Deprecated in Java")
                 override fun onError(id: String?) {
-                    if (id == utteranceId) mainHandler.post { onComplete() }
+                    if (id == finalChunkId) mainHandler.post { onComplete() }
+                }
+                override fun onError(id: String?, errorCode: Int) {
+                    if (id == finalChunkId) mainHandler.post { onComplete() }
                 }
             })
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+
+            sentences.forEachIndexed { idx, sentence ->
+                val isFirst = idx == 0
+                val isLast = idx == sentences.lastIndex
+                val queueMode = if (isFirst) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                val chunkId = if (isLast) finalChunkId else "${utteranceId}_c$idx"
+                engine.speak(sentence, queueMode, params, chunkId)
+                // Add calm natural breathing pause between sentences (260ms)
+                if (!isLast) {
+                    engine.playSilentUtterance(260L, TextToSpeech.QUEUE_ADD, "${utteranceId}_p$idx")
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to speak narration", e)
+            mainHandler.post { onComplete() }
         }
     }
 
@@ -170,8 +385,8 @@ class DocumentaryAudioEngine(context: Context) {
                         val fundamental = sin(2.0 * PI * f1 * t) * 0.55
                         val fifth = sin(2.0 * PI * f2 * t) * 0.30
                         val octave = sin(2.0 * PI * f3 * t) * 0.15
-                        // Low background bed (~-20dB) so documentary voiceover stays crystal clear
-                        val sample = ((fundamental + fifth + octave) * swell * 2100.0)
+                        // Low background bed (~-22dB) so documentary voiceover stays crystal clear
+                        val sample = ((fundamental + fifth + octave) * swell * 1850.0)
                             .toInt()
                             .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                             .toShort()
@@ -214,5 +429,67 @@ class DocumentaryAudioEngine(context: Context) {
         } catch (_: Exception) {
         }
         tts = null
+    }
+
+    companion object {
+        /**
+         * Offline-safe helper used by Final Video stitching to synthesize a normalized narration WAV
+         * using the selected male Hindi or English neural voice. Returns null cleanly if unavailable.
+         */
+        suspend fun synthesizeNarrationWav(
+            context: Context,
+            text: String,
+            preset: NarrationPreset,
+            pronunciationGuide: List<String>,
+            outFile: File
+        ): File? {
+            val cleaned = NarrationPronunciationNormalizer.normalizeForSpeech(text, preset, pronunciationGuide)
+            if (cleaned.isBlank()) return null
+
+            var engine: TextToSpeech? = null
+            return try {
+                val ready = withTimeoutOrNull(8_000L) {
+                    suspendCancellableCoroutine<Boolean> { cont ->
+                        engine = TextToSpeech(context.applicationContext) { status ->
+                            if (cont.isActive) cont.resume(status == TextToSpeech.SUCCESS)
+                        }
+                    }
+                } ?: false
+                val ttsInstance = engine
+                if (!ready || ttsInstance == null) return null
+
+                TtsMaleVoiceSelector.applyVoiceAndTuning(ttsInstance, preset)
+                val utteranceId = "synth_${UUID.randomUUID().toString().take(8)}"
+
+                val ok = withTimeoutOrNull(25_000L) {
+                    suspendCancellableCoroutine<Boolean> { cont ->
+                        ttsInstance.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(id: String?) = Unit
+                            override fun onDone(id: String?) {
+                                if (id == utteranceId && cont.isActive) cont.resume(true)
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(id: String?) {
+                                if (id == utteranceId && cont.isActive) cont.resume(false)
+                            }
+                            override fun onError(id: String?, errorCode: Int) {
+                                if (id == utteranceId && cont.isActive) cont.resume(false)
+                            }
+                        })
+                        val res = ttsInstance.synthesizeToFile(cleaned, Bundle(), outFile, utteranceId)
+                        if (res != TextToSpeech.SUCCESS && cont.isActive) {
+                            cont.resume(false)
+                        }
+                    }
+                } ?: false
+
+                if (ok && outFile.exists() && outFile.length() > 44L) outFile else null
+            } catch (e: Exception) {
+                Log.w(TAG, "TTS WAV synthesis skipped gracefully", e)
+                null
+            } finally {
+                runCatching { engine?.shutdown() }
+            }
+        }
     }
 }

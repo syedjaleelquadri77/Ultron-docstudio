@@ -36,7 +36,28 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.hypot
 
+import android.content.ContentValues
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import java.io.FileInputStream
+
+import com.example.model.NarrationPreset
+import java.nio.ByteBuffer
+
 private const val TAG = "DocumentaryExportEngine"
+
+data class VideoStitchOptions(
+    val includeIntroSlate: Boolean = true,
+    val includeOutroCredits: Boolean = true,
+    val burnSubtitles: Boolean = true,
+    val burnChapterHeaders: Boolean = true,
+    val includeNarrationAudio: Boolean = true,
+    val transitionDurationSeconds: Float = 0.75f,
+    val overrideOutputFormat: OutputFormat? = null,
+    val overrideColorGrade: ColorGradePreset? = null,
+    val overrideNarrationPreset: NarrationPreset? = null
+)
 
 data class ExportArtifacts(
     val videoFile: File,
@@ -46,16 +67,37 @@ data class ExportArtifacts(
 
 object DocumentaryExportEngine {
 
-    private const val EXPORT_FPS = 24
+    private const val EXPORT_FPS_SHORT = 24
+    private const val EXPORT_FPS_MEDIUM = 15
+    private const val EXPORT_FPS_LONG = 12
     private const val INTRO_SECONDS = 3
     private const val OUTRO_SECONDS = 3
-    private const val TRANSITION_FRAMES = 18 // 0.75s smooth transition at 24fps
 
-    fun buildSrtContent(scenes: List<DocumentaryScene>): String {
+    fun selectAdaptiveFps(totalDurationSeconds: Int): Int = when {
+        totalDurationSeconds <= 240 -> EXPORT_FPS_SHORT
+        totalDurationSeconds <= 720 -> EXPORT_FPS_MEDIUM
+        else -> EXPORT_FPS_LONG
+    }
+
+    fun estimateTotalDurationSeconds(
+        scenes: List<DocumentaryScene>,
+        options: VideoStitchOptions = VideoStitchOptions()
+    ): Int {
+        if (scenes.isEmpty()) return 0
+        val totalScenesSec = scenes.sumOf { it.durationSeconds.coerceIn(4, 240) }
+        val intro = if (options.includeIntroSlate) INTRO_SECONDS else 0
+        val outro = if (options.includeOutroCredits) OUTRO_SECONDS else 0
+        return intro + totalScenesSec + outro
+    }
+
+    fun buildSrtContent(
+        scenes: List<DocumentaryScene>,
+        includeIntroSlate: Boolean = true
+    ): String {
         val sb = StringBuilder()
-        var cursorSec = INTRO_SECONDS
+        var cursorSec = if (includeIntroSlate) INTRO_SECONDS else 0
         scenes.forEachIndexed { idx, scene ->
-            val duration = scene.durationSeconds.coerceIn(4, 60)
+            val duration = scene.durationSeconds.coerceIn(4, 240)
             val start = formatSrtTime(cursorSec)
             val end = formatSrtTime(cursorSec + duration)
             sb.appendLine(idx + 1)
@@ -123,21 +165,48 @@ object DocumentaryExportEngine {
         context: Context,
         project: DocumentaryProject,
         scenes: List<DocumentaryScene>,
+        options: VideoStitchOptions = VideoStitchOptions(),
         onProgress: (Float, String) -> Unit
     ): ExportArtifacts = withContext(Dispatchers.IO) {
+        require(scenes.isNotEmpty()) { "Connect at least one scene before stitching the final video." }
         val dir = File(context.filesDir, "documentaries/${project.id.ifBlank { "export" }}")
         if (!dir.exists()) dir.mkdirs()
 
         val subtitleFile = File(dir, "subtitles.srt")
-        subtitleFile.writeText(buildSrtContent(scenes))
+        subtitleFile.writeText(buildSrtContent(scenes, includeIntroSlate = options.includeIntroSlate))
 
         val screenplayFile = File(dir, "screenplay_and_sources.md")
         screenplayFile.writeText(buildScreenplayMarkdown(project, scenes))
 
         val videoFile = File(dir, "ultron_documentary.mp4")
+
+        // Pre-compute exact full-length scene audio windows without shrinking long documentaries
+        var cursorSec = if (options.includeIntroSlate) INTRO_SECONDS.toFloat() else 0f
+        val audioWindows = mutableListOf<SceneAudioWindow>()
+        scenes.forEach { scene ->
+            val fullDur = scene.durationSeconds.coerceIn(4, 240).toFloat()
+            audioWindows.add(SceneAudioWindow(scene, cursorSec, fullDur))
+            cursorSec += fullDur
+        }
+        val totalVideoSec = cursorSec + (if (options.includeOutroCredits) OUTRO_SECONDS.toFloat() else 0f)
+
+        val encodedAudio = if (options.includeNarrationAudio) {
+            val chosenVoice = options.overrideNarrationPreset ?: project.narrationEnum()
+            NarrationTrackMuxer.buildAlignedNarrationAacTrack(
+                context = context,
+                windows = audioWindows,
+                totalDurationSeconds = totalVideoSec,
+                preset = chosenVoice,
+                pronunciationGuide = project.pronunciationGuide,
+                onProgress = { msg -> onProgress(0.05f, msg) }
+            )
+        } else null
+
         renderMp4Video(
             project = project,
             scenes = scenes,
+            options = options,
+            encodedAudio = encodedAudio,
             outputFile = videoFile,
             onProgress = onProgress
         )
@@ -149,16 +218,64 @@ object DocumentaryExportEngine {
         )
     }
 
+    /**
+     * Zero-permission save to Movies/UltronDocStudio via MediaStore on Android 10+ (API 29+).
+     * Returns a user-facing confirmation message.
+     */
+    suspend fun saveVideoToDeviceMovies(
+        context: Context,
+        videoFile: File,
+        projectTitle: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(videoFile.exists()) { "Rendered video file was not found." }
+            val safeTitle = projectTitle
+                .replace(Regex("[^A-Za-z0-9_\\- ]"), "")
+                .trim()
+                .replace(Regex("\\s+"), "_")
+                .take(40)
+                .ifBlank { "Ultron_Documentary" }
+            val displayName = "${safeTitle}_${System.currentTimeMillis() / 1000}.mp4"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/UltronDocStudio")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("Could not create video entry in Movies folder.")
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(videoFile).use { input -> input.copyTo(out) }
+                } ?: throw IllegalStateException("Could not write video stream to Movies folder.")
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                "Saved to Movies/UltronDocStudio/$displayName"
+            } else {
+                val externalMovies = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                    ?: context.filesDir
+                val target = File(externalMovies, displayName)
+                videoFile.copyTo(target, overwrite = true)
+                "Saved video to ${target.name} (use Share MP4 to export to other apps)"
+            }
+        }
+    }
+
     fun getShareUri(context: Context, file: File): Uri =
         FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 
     private fun renderMp4Video(
         project: DocumentaryProject,
         scenes: List<DocumentaryScene>,
+        options: VideoStitchOptions,
+        encodedAudio: EncodedAudioTrack?,
         outputFile: File,
         onProgress: (Float, String) -> Unit
     ) {
-        val formatEnum = project.outputFormatEnum()
+        val formatEnum = options.overrideOutputFormat ?: project.outputFormatEnum()
         // Hardware-compatible H.264 encoder dimensions (multiples of 16)
         val width = when (formatEnum) {
             OutputFormat.YOUTUBE_16_9 -> 960
@@ -170,9 +287,13 @@ object DocumentaryExportEngine {
             OutputFormat.SHORTS_9_16 -> 960
             OutputFormat.SQUARE_1_1 -> 720
         }
-        val fps = EXPORT_FPS
-        val bitRate = 3_600_000
-        val colorGrade = project.colorGradeEnum()
+        val estimatedTotalSec = estimateTotalDurationSeconds(scenes, options)
+        val fps = selectAdaptiveFps(estimatedTotalSec)
+        val bitRate = if (fps >= 20) 3_600_000 else 2_800_000
+        val colorGrade = options.overrideColorGrade ?: project.colorGradeEnum()
+        val configuredTransitionFrames = (fps * options.transitionDurationSeconds.coerceIn(0.25f, 1.5f))
+            .toInt()
+            .coerceIn(4, fps * 2)
 
         val mediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -187,6 +308,8 @@ object DocumentaryExportEngine {
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var trackIndex = -1
+        var audioTrackIndex = -1
+        var audioSampleCursor = 0
         var muxerStarted = false
         var inputSurface: android.view.Surface? = null
 
@@ -197,8 +320,24 @@ object DocumentaryExportEngine {
             codec.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
+            val audioInfo = MediaCodec.BufferInfo()
             val frameDurationUs = 1_000_000L / fps
             var outputFrameIndex = 0L
+
+            fun flushAudioUpTo(limitPtsUs: Long) {
+                val track = encodedAudio ?: return
+                if (!muxerStarted || audioTrackIndex < 0) return
+                while (audioSampleCursor < track.samples.size) {
+                    val sample = track.samples[audioSampleCursor]
+                    if (sample.presentationTimeUs > limitPtsUs) break
+                    audioInfo.offset = 0
+                    audioInfo.size = sample.bytes.size
+                    audioInfo.presentationTimeUs = sample.presentationTimeUs
+                    audioInfo.flags = sample.flags
+                    muxer.writeSampleData(audioTrackIndex, ByteBuffer.wrap(sample.bytes), audioInfo)
+                    audioSampleCursor++
+                }
+            }
 
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) codec.signalEndOfInputStream()
@@ -211,6 +350,9 @@ object DocumentaryExportEngine {
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
                                 trackIndex = muxer.addTrack(codec.outputFormat)
+                                if (encodedAudio != null) {
+                                    audioTrackIndex = muxer.addTrack(encodedAudio.format)
+                                }
                                 muxer.start()
                                 muxerStarted = true
                             }
@@ -222,12 +364,17 @@ object DocumentaryExportEngine {
                             ) {
                                 encoded.position(bufferInfo.offset)
                                 encoded.limit(bufferInfo.offset + bufferInfo.size)
-                                bufferInfo.presentationTimeUs = outputFrameIndex * frameDurationUs
+                                val videoPtsUs = outputFrameIndex * frameDurationUs
+                                bufferInfo.presentationTimeUs = videoPtsUs
                                 outputFrameIndex++
                                 muxer.writeSampleData(trackIndex, encoded, bufferInfo)
+                                flushAudioUpTo(videoPtsUs)
                             }
                             codec.releaseOutputBuffer(outIndex, false)
-                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                flushAudioUpTo(Long.MAX_VALUE)
+                                break
+                            }
                         }
                     }
                 }
@@ -243,45 +390,47 @@ object DocumentaryExportEngine {
                 drainEncoder(false)
             }
 
-            // Cap total full-length encode duration safely on mobile while preserving full script coverage
-            val totalScriptSeconds = scenes.sumOf { it.durationSeconds.coerceIn(5, 25) }.coerceAtLeast(1)
-            val durationScale = if (totalScriptSeconds > 180) 180f / totalScriptSeconds.toFloat() else 1f
-            val totalSteps = (scenes.size + 2).coerceAtLeast(3)
+            // Preserve full scene durations (supports 5, 10, 15, 30+ minute documentaries without shrinking)
+            val totalSteps = (scenes.size + (if (options.includeIntroSlate) 1 else 0) + (if (options.includeOutroCredits) 1 else 0)).coerceAtLeast(1)
 
-            // 1. Opening Title Sequence (3 seconds with smooth fade-in & fade-out)
-            onProgress(0.06f, "Encoding 24fps opening cinema slate...")
-            val introFrames = fps * INTRO_SECONDS
-            for (f in 0 until introFrames) {
-                val t = f.toFloat() / introFrames.toFloat()
-                val fadeIn = (t / 0.30f).coerceIn(0f, 1f)
-                val fadeOut = ((1f - t) / 0.20f).coerceIn(0f, 1f)
-                val alpha = (smoothStep(minOf(fadeIn, fadeOut)) * 255).toInt().coerceIn(0, 255)
-                renderFrame { canvas ->
-                    drawOpeningSlate(canvas, width, height, project, alpha)
+            // 1. Optional Opening Title Sequence (3 seconds with smooth fade-in & fade-out)
+            if (options.includeIntroSlate) {
+                onProgress(0.06f, "Encoding ${fps}fps opening cinema slate...")
+                val introFrames = fps * INTRO_SECONDS
+                for (f in 0 until introFrames) {
+                    val t = f.toFloat() / introFrames.toFloat()
+                    val fadeIn = (t / 0.30f).coerceIn(0f, 1f)
+                    val fadeOut = ((1f - t) / 0.20f).coerceIn(0f, 1f)
+                    val alpha = (smoothStep(minOf(fadeIn, fadeOut)) * 255).toInt().coerceIn(0, 255)
+                    renderFrame { canvas ->
+                        drawOpeningSlate(canvas, width, height, project, alpha)
+                    }
                 }
             }
 
-            // 2. Full-Length Script-Matched Storyboard Frames + Smooth Cinematic Transitions
+            // 2. Connected Storyboard Scenes + Smooth Cinematic Transitions
             // Keep at most 2 scaled bitmaps in memory at once for zero OOM risk
             var currentBitmap: Bitmap? = scenes.firstOrNull()?.let { loadSampledBitmap(it.localImagePath, width, height) }
             try {
                 scenes.forEachIndexed { idx, scene ->
                     val nextScene = scenes.getOrNull(idx + 1)
                     val nextBitmap = nextScene?.let { loadSampledBitmap(it.localImagePath, width, height) }
-                    val scaledDurationSec = (scene.durationSeconds.coerceIn(5, 25) * durationScale).coerceAtLeast(4f)
-                    val totalSceneFrames = (fps * scaledDurationSec).toInt().coerceAtLeast(fps * 4)
-                    val transitionCount = if (nextScene != null) minOf(TRANSITION_FRAMES, totalSceneFrames / 3) else 0
+                    val sceneDurationSec = scene.durationSeconds.coerceIn(4, 240)
+                    val totalSceneFrames = (fps * sceneDurationSec).coerceAtLeast(fps * 4)
+                    val transitionCount = if (nextScene != null) minOf(configuredTransitionFrames, totalSceneFrames / 3) else 0
                     val bodyFrames = (totalSceneFrames - transitionCount).coerceAtLeast(1)
 
                     onProgress(
                         0.10f + 0.80f * ((idx + 1).toFloat() / totalSteps.toFloat()),
-                        "Rendering frame ${idx + 1}/${scenes.size} (${scene.transitionMode().displayName}): ${scene.sceneTitle}"
+                        "Stitching scene ${idx + 1}/${scenes.size} (${sceneDurationSec}s, ${scene.transitionMode().displayName}): ${scene.sceneTitle}"
                     )
 
-                    // Main scene body with smooth eased camera motion
+                    // Main scene body with smooth eased camera motion & progressive subtitles
                     for (f in 0 until bodyFrames) {
                         val progress = f.toFloat() / totalSceneFrames.toFloat()
-                        val entryFade = if (idx == 0 && f < 12) smoothStep(f / 12f) else 1f
+                        val entryFade = if (idx == 0 && f < (fps / 2).coerceAtLeast(6)) {
+                            smoothStep(f / (fps / 2f).coerceAtLeast(6f))
+                        } else 1f
                         renderFrame { canvas ->
                             drawSceneLayer(
                                 canvas = canvas,
@@ -293,7 +442,7 @@ object DocumentaryExportEngine {
                                 colorGrade = colorGrade,
                                 alpha = (entryFade * 255).toInt()
                             )
-                            drawSceneOverlays(canvas, width, height, scene, (entryFade * 255).toInt())
+                            drawSceneOverlays(canvas, width, height, scene, (entryFade * 255).toInt(), options, progress)
                         }
                     }
 
@@ -318,7 +467,8 @@ object DocumentaryExportEngine {
                                     inProgress = inProgress,
                                     transitionMode = transitionMode,
                                     t = easedT,
-                                    colorGrade = colorGrade
+                                    colorGrade = colorGrade,
+                                    options = options
                                 )
                             }
                         }
@@ -332,18 +482,20 @@ object DocumentaryExportEngine {
                 currentBitmap?.recycle()
             }
 
-            // 3. Ending Credits & Verified Sources (3 seconds with smooth fade-in)
-            onProgress(0.95f, "Encoding verified sources & end credits...")
-            val outroFrames = fps * OUTRO_SECONDS
-            for (f in 0 until outroFrames) {
-                val alpha = (smoothStep((f.toFloat() / (fps * 0.8f)).coerceIn(0f, 1f)) * 255).toInt()
-                renderFrame { canvas ->
-                    drawCreditsSlate(canvas, width, height, project, alpha)
+            // 3. Optional Ending Credits & Verified Sources (3 seconds with smooth fade-in)
+            if (options.includeOutroCredits) {
+                onProgress(0.95f, "Encoding verified sources & end credits...")
+                val outroFrames = fps * OUTRO_SECONDS
+                for (f in 0 until outroFrames) {
+                    val alpha = (smoothStep((f.toFloat() / (fps * 0.8f)).coerceIn(0f, 1f)) * 255).toInt()
+                    renderFrame { canvas ->
+                        drawCreditsSlate(canvas, width, height, project, alpha)
+                    }
                 }
             }
 
             drainEncoder(true)
-            onProgress(1f, "Full-length 24fps documentary MP4 rendered successfully.")
+            onProgress(1f, "Stitched ${scenes.size} scenes into final 24fps MP4 video.")
         } catch (e: Exception) {
             Log.e(TAG, "MP4 export failed", e)
             throw e
@@ -382,7 +534,8 @@ object DocumentaryExportEngine {
         inProgress: Float,
         transitionMode: TransitionMode,
         t: Float,
-        colorGrade: ColorGradePreset
+        colorGrade: ColorGradePreset,
+        options: VideoStitchOptions
     ) {
         canvas.drawColor(Color.parseColor("#0B0E14"))
         val outAlpha = ((1f - t) * 255).toInt().coerceIn(0, 255)
@@ -393,9 +546,9 @@ object DocumentaryExportEngine {
                 drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255)
                 drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, inAlpha)
                 if (t < 0.5f) {
-                    drawSceneOverlays(canvas, width, height, outScene, ((1f - t * 2f) * 255).toInt())
+                    drawSceneOverlays(canvas, width, height, outScene, ((1f - t * 2f) * 255).toInt(), options)
                 } else {
-                    drawSceneOverlays(canvas, width, height, inScene, (((t - 0.5f) * 2f) * 255).toInt())
+                    drawSceneOverlays(canvas, width, height, inScene, (((t - 0.5f) * 2f) * 255).toInt(), options)
                 }
             }
 
@@ -403,11 +556,11 @@ object DocumentaryExportEngine {
                 if (t < 0.5f) {
                     val alpha = ((1f - t * 2f) * 255).toInt().coerceIn(0, 255)
                     drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, alpha)
-                    drawSceneOverlays(canvas, width, height, outScene, alpha)
+                    drawSceneOverlays(canvas, width, height, outScene, alpha, options)
                 } else {
                     val alpha = (((t - 0.5f) * 2f) * 255).toInt().coerceIn(0, 255)
                     drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, alpha)
-                    drawSceneOverlays(canvas, width, height, inScene, alpha)
+                    drawSceneOverlays(canvas, width, height, inScene, alpha, options)
                 }
             }
 
@@ -425,7 +578,7 @@ object DocumentaryExportEngine {
 
                 val activeScene = if (t < 0.5f) outScene else inScene
                 val overlayAlpha = if (t < 0.5f) ((1f - t * 2f) * 255).toInt() else (((t - 0.5f) * 2f) * 255).toInt()
-                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha)
+                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha, options)
             }
 
             TransitionMode.MAP_WIPE -> {
@@ -447,7 +600,7 @@ object DocumentaryExportEngine {
                 canvas.drawRect(wipeX - 24f, 0f, wipeX + 8f, height.toFloat(), seamPaint)
                 val activeScene = if (t < 0.5f) outScene else inScene
                 val overlayAlpha = if (t < 0.5f) ((1f - t * 2f) * 255).toInt() else (((t - 0.5f) * 2f) * 255).toInt()
-                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha)
+                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha, options)
             }
 
             TransitionMode.IRIS_DISSOLVE -> {
@@ -462,7 +615,7 @@ object DocumentaryExportEngine {
                 canvas.restore()
                 val activeScene = if (t < 0.5f) outScene else inScene
                 val overlayAlpha = if (t < 0.5f) ((1f - t * 2f) * 255).toInt() else (((t - 0.5f) * 2f) * 255).toInt()
-                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha)
+                drawSceneOverlays(canvas, width, height, activeScene, overlayAlpha, options)
             }
         }
     }
@@ -546,74 +699,89 @@ object DocumentaryExportEngine {
         width: Int,
         height: Int,
         scene: DocumentaryScene,
-        alpha: Int
+        alpha: Int,
+        options: VideoStitchOptions,
+        sceneProgress: Float = 0f
     ) {
         val clampedAlpha = alpha.coerceIn(0, 255)
         if (clampedAlpha < 8) return
+        if (!options.burnChapterHeaders && !options.burnSubtitles) return
         val factor = clampedAlpha / 255f
 
-        // Top & bottom cinema vignette gradients
-        val topShade = Paint().apply {
-            shader = LinearGradient(
-                0f, 0f, 0f, height * 0.24f,
-                Color.argb((190 * factor).toInt(), 8, 10, 14), Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, 0f, width.toFloat(), height * 0.24f, topShade)
-
-        val bottomShade = Paint().apply {
-            shader = LinearGradient(
-                0f, height * 0.58f, 0f, height.toFloat(),
-                Color.TRANSPARENT, Color.argb((230 * factor).toInt(), 8, 10, 14),
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, height * 0.58f, width.toFloat(), height.toFloat(), bottomShade)
-
-        // Chapter & Date/Location Header
-        val pad = width * 0.045f
-        val chapterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E5A93C")
-            this.alpha = clampedAlpha
-            textSize = height * 0.032f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        }
-        canvas.drawText(scene.chapterTitle.uppercase(Locale.US), pad, height * 0.08f, chapterPaint)
-
-        val locDate = listOf(scene.dateLabel, scene.locationLabel).filter { it.isNotBlank() }.joinToString("  •  ")
-        if (locDate.isNotBlank()) {
-            val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#F4EFE6")
-                this.alpha = clampedAlpha
-                textSize = height * 0.028f
+        if (options.burnChapterHeaders) {
+            val topShade = Paint().apply {
+                shader = LinearGradient(
+                    0f, 0f, 0f, height * 0.24f,
+                    Color.argb((190 * factor).toInt(), 8, 10, 14), Color.TRANSPARENT,
+                    Shader.TileMode.CLAMP
+                )
             }
-            canvas.drawText(locDate, pad, height * 0.13f, metaPaint)
-        }
+            canvas.drawRect(0f, 0f, width.toFloat(), height * 0.24f, topShade)
 
-        // Reconstruction Disclosure Badge (top right)
-        if (scene.reconstructionLabeled) {
-            val badgeText = if (scene.factStatus == "DISPUTED") "HISTORICAL RECONSTRUCTION • DISPUTED" else "AI HISTORICAL RECONSTRUCTION"
-            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#F6CB73")
+            val pad = width * 0.045f
+            val chapterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#E5A93C")
                 this.alpha = clampedAlpha
-                textSize = height * 0.024f
-                textAlign = Paint.Align.RIGHT
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                textSize = height * 0.032f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             }
-            canvas.drawText(badgeText, width - pad, height * 0.08f, badgePaint)
+            canvas.drawText(scene.chapterTitle.uppercase(Locale.US), pad, height * 0.08f, chapterPaint)
+
+            val locDate = listOf(scene.dateLabel, scene.locationLabel).filter { it.isNotBlank() }.joinToString("  •  ")
+            if (locDate.isNotBlank()) {
+                val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#F4EFE6")
+                    this.alpha = clampedAlpha
+                    textSize = height * 0.028f
+                }
+                canvas.drawText(locDate, pad, height * 0.13f, metaPaint)
+            }
+
+            if (scene.reconstructionLabeled) {
+                val badgeText = if (scene.factStatus == "DISPUTED") "HISTORICAL RECONSTRUCTION • DISPUTED" else "AI HISTORICAL RECONSTRUCTION"
+                val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#F6CB73")
+                    this.alpha = clampedAlpha
+                    textSize = height * 0.024f
+                    textAlign = Paint.Align.RIGHT
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                }
+                canvas.drawText(badgeText, width - pad, height * 0.08f, badgePaint)
+            }
         }
 
-        // Burned-in Subtitles (bottom)
-        val subtitleText = scene.subtitleCue.ifBlank { scene.narrationText }.take(180)
-        val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            this.alpha = clampedAlpha
-            textSize = height * 0.038f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setShadowLayer(4f, 0f, 2f, Color.argb(clampedAlpha, 0, 0, 0))
+        if (options.burnSubtitles) {
+            val bottomShade = Paint().apply {
+                shader = LinearGradient(
+                    0f, height * 0.58f, 0f, height.toFloat(),
+                    Color.TRANSPARENT, Color.argb((230 * factor).toInt(), 8, 10, 14),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawRect(0f, height * 0.58f, width.toFloat(), height.toFloat(), bottomShade)
+
+            val fullCaption = scene.subtitleCue.ifBlank { scene.narrationText }.trim()
+            val subtitleText = selectSubtitleSliceForProgress(fullCaption, sceneProgress)
+            val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                this.alpha = clampedAlpha
+                textSize = height * 0.038f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setShadowLayer(4f, 0f, 2f, Color.argb(clampedAlpha, 0, 0, 0))
+            }
+            drawCenteredMultiline(canvas, subtitleText, subPaint, width, height * 0.78f, (width * 0.88f).toInt())
         }
-        drawCenteredMultiline(canvas, subtitleText, subPaint, width, height * 0.78f, (width * 0.88f).toInt())
+    }
+
+    internal fun selectSubtitleSliceForProgress(fullCaption: String, progress: Float): String {
+        if (fullCaption.length <= 150) return fullCaption
+        val sentences = fullCaption
+            .split(Regex("(?<=[.!?।॥])\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        if (sentences.size <= 1) return fullCaption.take(170)
+        val idx = (progress.coerceIn(0f, 0.999f) * sentences.size).toInt().coerceIn(0, sentences.lastIndex)
+        return sentences[idx].take(170)
     }
 
     private fun loadSampledBitmap(path: String, reqWidth: Int, reqHeight: Int): Bitmap? {

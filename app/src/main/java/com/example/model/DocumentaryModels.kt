@@ -152,57 +152,191 @@ enum class NarrationPreset(
     val languageName: String,
     val voiceDirection: String,
     val ttsPitch: Float,
-    val ttsSpeechRate: Float
+    val ttsSpeechRate: Float,
+    val isMale: Boolean = true,
+    val preferredVoiceTokens: List<String> = emptyList(),
+    val auditionSample: String = ""
 ) {
-    DEEP_MALE(
-        "Deep Male Documentary", "en-US", "English",
-        "Authoritative deep baritone documentary narration with measured dramatic pauses.",
-        0.76f, 0.88f
+    // --- FREE ENGLISH MALE VOICES (CALM, DECENT, SCHOLARLY & DEEP) ---
+    CALM_MALE_ENGLISH(
+        displayName = "Aarav — Calm & Decent Male (EN)",
+        languageTag = "en-IN",
+        languageName = "English",
+        voiceDirection = "Gentle, composed, and crystal-clear male voice with balanced natural pronunciation.",
+        ttsPitch = 0.94f,
+        ttsSpeechRate = 0.90f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-in-x-end", "en-in-x-ene", "en-us-x-iom", "en-gb-x-gbb"),
+        auditionSample = "Across centuries of quiet discovery, human knowledge endured through careful records and timeless architecture."
     ),
-    POWERFUL_STORYTELLER(
-        "Powerful Historical Storyteller", "en-US", "English",
-        "Commanding epic historical cadence with vivid emotional gravity and rhythm.",
-        0.84f, 0.90f
+    DECENT_BRITISH_MALE(
+        displayName = "Arthur — Decent Scholar Male (EN)",
+        languageTag = "en-GB",
+        languageName = "English",
+        voiceDirection = "Polite, refined British documentary gentleman voice with crisp diction and calm authority.",
+        ttsPitch = 0.93f,
+        ttsSpeechRate = 0.91f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-gb-x-gbb", "en-gb-x-gbd", "en-gb-x-rjs", "en-us-x-iom"),
+        auditionSample = "Beneath these weathered limestone arches lies a remarkable chronicle verified by primary historical archives."
+    ),
+    WARM_BARITONE_ENGLISH(
+        displayName = "Marcus — Warm Baritone Male (EN)",
+        languageTag = "en-US",
+        languageName = "English",
+        voiceDirection = "Smooth, warm, resonant male voice ideal for long-form immersive storytelling.",
+        ttsPitch = 0.87f,
+        ttsSpeechRate = 0.88f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-us-x-tpd", "en-us-x-iom", "en-au-x-aub", "en-gb-x-gbd"),
+        auditionSample = "At dawn, the caravan routes awakened, connecting scholars, merchants, and artisans across three continents."
+    ),
+    DEEP_MALE(
+        displayName = "Deep Male Documentary (EN)",
+        languageTag = "en-US",
+        languageName = "English",
+        voiceDirection = "Authoritative deep baritone documentary narration with measured dramatic pauses.",
+        ttsPitch = 0.80f,
+        ttsSpeechRate = 0.86f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-us-x-tpd", "en-gb-x-gbd", "en-us-x-iom"),
+        auditionSample = "History remembers not only empires built in stone, but the enduring ideas that outlived every border."
     ),
     CALM_EDUCATIONAL(
-        "Calm Educational Narrator", "en-GB", "English",
-        "Clear, articulate academic broadcast voice ideal for complex chronology and learning.",
-        0.98f, 0.94f
+        displayName = "Calm Educational Male (EN)",
+        languageTag = "en-GB",
+        languageName = "English",
+        voiceDirection = "Clear, articulate male academic broadcast voice ideal for complex chronology and learning.",
+        ttsPitch = 0.95f,
+        ttsSpeechRate = 0.92f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-gb-x-gbb", "en-in-x-end", "en-us-x-iom"),
+        auditionSample = "Let us examine the chronological evidence step by step, separating verified consensus from disputed accounts."
+    ),
+    POWERFUL_STORYTELLER(
+        displayName = "Powerful Storyteller Male (EN)",
+        languageTag = "en-US",
+        languageName = "English",
+        voiceDirection = "Commanding epic male historical cadence with vivid emotional gravity and rhythm.",
+        ttsPitch = 0.84f,
+        ttsSpeechRate = 0.88f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-us-x-iom", "en-us-x-tpd", "en-gb-x-rjs"),
+        auditionSample = "In a single decisive season, the balance of the ancient world shifted forever."
     ),
     DRAMATIC_CINEMATIC(
-        "Dramatic Cinematic Narrator", "en-US", "English",
-        "Suspenseful theatrical voiceover with deliberate pacing and high-stakes emphasis.",
-        0.80f, 0.84f
-    ),
-    FEMALE_DOCUMENTARY(
-        "Female Documentary Narrator", "en-GB", "English",
-        "Warm, poised documentary narrator combining journalistic rigor with clarity.",
-        1.14f, 0.93f
-    ),
-    ARABIC_NARRATION(
-        "Arabic Narration (العربية)", "ar", "Arabic",
-        "Eloquent Modern Standard Arabic (Fusha) documentary broadcast narration.",
-        0.90f, 0.88f
-    ),
-    URDU_NARRATION(
-        "Urdu Narration (اردو)", "ur", "Urdu",
-        "Refined literary Urdu documentary storytelling with accurate classical pronunciation.",
-        0.92f, 0.88f
-    ),
-    HINDI_NARRATION(
-        "Hindi Narration (हिन्दी)", "hi", "Hindi",
-        "Authoritative formal Hindi documentary narration with crisp historical diction.",
-        0.94f, 0.90f
+        displayName = "Dramatic Cinematic Male (EN)",
+        languageTag = "en-US",
+        languageName = "English",
+        voiceDirection = "Suspenseful theatrical male voiceover with deliberate pacing and high-stakes emphasis.",
+        ttsPitch = 0.82f,
+        ttsSpeechRate = 0.84f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-us-x-tpd", "en-gb-x-gbd", "en-au-x-aub"),
+        auditionSample = "Behind closed palace doors, a quiet treaty was signed that would reshape the next two centuries."
     ),
     ENGLISH_NARRATION(
-        "English Broadcast", "en-US", "English",
-        "Balanced international public-broadcasting English documentary narration.",
-        0.95f, 0.94f
+        displayName = "English Broadcast Male (EN)",
+        languageTag = "en-US",
+        languageName = "English",
+        voiceDirection = "Balanced international public-broadcasting male English documentary narration.",
+        ttsPitch = 0.94f,
+        ttsSpeechRate = 0.92f,
+        isMale = true,
+        preferredVoiceTokens = listOf("en-us-x-iom", "en-in-x-end", "en-gb-x-gbb"),
+        auditionSample = "From primary manuscripts to modern archaeology, every detail tells part of a verified human story."
+    ),
+
+    // --- FREE HINDI MALE VOICES (CALM, DECENT, SCHOLARLY & DEEP — हिन्दी) ---
+    HINDI_CALM_MALE(
+        displayName = "Kabir — Calm & Decent Male (हिन्दी)",
+        languageTag = "hi-IN",
+        languageName = "Hindi",
+        voiceDirection = "Shant, sabhya aur spasht purush awaz jo har shabd ka shuddh aur aaramdayak uchcharan karti hai.",
+        ttsPitch = 0.95f,
+        ttsSpeechRate = 0.89f,
+        isMale = true,
+        preferredVoiceTokens = listOf("hi-in-x-hid", "hi-in-x-hie", "hi-in-x-cfn", "hi-in"),
+        auditionSample = "सदियों के इतिहास में, शांत शोध और प्रमाणित दस्तावेज़ों ने मानव सभ्यता की सच्ची कहानी को जीवित रखा है।"
+    ),
+    HINDI_DECENT_SCHOLAR(
+        displayName = "Raghav — Decent Scholar Male (हिन्दी)",
+        languageTag = "hi-IN",
+        languageName = "Hindi",
+        voiceDirection = "Shikshatmak aur vinamra purush documentary narrator, shuddh Hindi uchcharan ke saath.",
+        ttsPitch = 0.98f,
+        ttsSpeechRate = 0.92f,
+        isMale = true,
+        preferredVoiceTokens = listOf("hi-in-x-hie", "hi-in-x-hid", "hi-in"),
+        auditionSample = "आइए इस ऐतिहासिक कालखंड के प्रमुख तथ्यों और अभिलेखों को क्रमबद्ध और स्पष्ट रूप से समझते हैं।"
+    ),
+    HINDI_DEEP_STORYTELLER(
+        displayName = "Vikram — Deep Storyteller Male (हिन्दी)",
+        languageTag = "hi-IN",
+        languageName = "Hindi",
+        voiceDirection = "Gambhir, prabhavshali aur ruchi-purn purush kathavachak awaz itihaas aur virasat ke liye.",
+        ttsPitch = 0.85f,
+        ttsSpeechRate = 0.85f,
+        isMale = true,
+        preferredVoiceTokens = listOf("hi-in-x-hid", "hi-in-x-hie", "hi-in"),
+        auditionSample = "यह उस युग की गाथा है, जब प्राचीन नगरों की वास्तुकला और विद्वानों के ज्ञान ने पूरे विश्व को दिशा दी।"
+    ),
+    HINDI_NARRATION(
+        displayName = "Hindi Documentary Male (हिन्दी)",
+        languageTag = "hi-IN",
+        languageName = "Hindi",
+        voiceDirection = "Authoritative formal male Hindi documentary narration with crisp historical diction.",
+        ttsPitch = 0.91f,
+        ttsSpeechRate = 0.88f,
+        isMale = true,
+        preferredVoiceTokens = listOf("hi-in-x-hie", "hi-in-x-hid", "hi-in"),
+        auditionSample = "प्राचीन पांडुलिपियों और पुरातत्व प्रमाणों के माध्यम से आज हम अतीत के अनसुने अध्यायों को देखते हैं।"
+    ),
+
+    // --- ADDITIONAL MULTILINGUAL & FEMALE PRESETS (PRESERVED FOR COMPATIBILITY) ---
+    FEMALE_DOCUMENTARY(
+        displayName = "Female Documentary Narrator (EN)",
+        languageTag = "en-GB",
+        languageName = "English",
+        voiceDirection = "Warm, poised documentary narrator combining journalistic rigor with clarity.",
+        ttsPitch = 1.06f,
+        ttsSpeechRate = 0.93f,
+        isMale = false,
+        preferredVoiceTokens = listOf("en-gb-x-gba", "en-gb-x-gbc", "en-us-x-sfg", "en-in-x-enc"),
+        auditionSample = "Through careful preservation and archival research, forgotten voices from history return to light."
+    ),
+    ARABIC_NARRATION(
+        displayName = "Arabic Narration (العربية)",
+        languageTag = "ar",
+        languageName = "Arabic",
+        voiceDirection = "Eloquent Modern Standard Arabic (Fusha) documentary broadcast narration.",
+        ttsPitch = 0.90f,
+        ttsSpeechRate = 0.88f,
+        isMale = true,
+        preferredVoiceTokens = listOf("ar-xa-x-ard", "ar-xa-x-arc", "ar-"),
+        auditionSample = "في صفحات التاريخ الموثّق، تبقى المعرفة والعمران شاهداً حياً على حضارة الإنسان."
+    ),
+    URDU_NARRATION(
+        displayName = "Urdu Narration (اردو)",
+        languageTag = "ur",
+        languageName = "Urdu",
+        voiceDirection = "Refined literary Urdu documentary storytelling with accurate classical pronunciation.",
+        ttsPitch = 0.92f,
+        ttsSpeechRate = 0.88f,
+        isMale = true,
+        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-in", "ur-"),
+        auditionSample = "تاریخ کے مستند اوراق ہمیں گزشتہ صدیوں کی تہذیب اور علمی ورثے سے روشناس کراتے ہیں۔"
     );
 
     companion object {
         fun fromRaw(raw: String): NarrationPreset =
             entries.firstOrNull { it.name == raw } ?: DEEP_MALE
+
+        val englishMalePresets: List<NarrationPreset>
+            get() = entries.filter { it.isMale && it.languageName == "English" }
+
+        val hindiMalePresets: List<NarrationPreset>
+            get() = entries.filter { it.isMale && it.languageName == "Hindi" }
     }
 }
 

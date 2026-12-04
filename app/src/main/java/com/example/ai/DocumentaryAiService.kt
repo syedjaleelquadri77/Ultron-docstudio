@@ -54,10 +54,10 @@ import java.util.Locale
 import java.util.UUID
 
 private const val TAG = "DocumentaryAiService"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_STREAM_TIMEOUT_MS = 28_000L
-private const val FALLBACK_UNARY_TIMEOUT_MS = 28_000L
-private const val IMAGE_TIMEOUT_MS = 60_000L
+private const val PRIMARY_TIMEOUT_MS = 65_000L
+private const val FALLBACK_STREAM_TIMEOUT_MS = 65_000L
+private const val FALLBACK_UNARY_TIMEOUT_MS = 75_000L
+private const val IMAGE_TIMEOUT_MS = 75_000L
 private const val MAX_INLINE_BYTES = 18 * 1024 * 1024 // < 20MB Firebase AI inline limit
 
 private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
@@ -98,6 +98,12 @@ data class QualityAuditResult(
     val qcScore: Int,
     val qcSummary: String,
     val checks: List<QualityCheckItem>
+)
+
+data class StoryboardPlan(
+    val frameCount: Int,
+    val targetSecondsPerFrame: Int,
+    val targetWordsPerFrame: Int
 )
 
 class DocumentaryAiService {
@@ -180,9 +186,9 @@ class DocumentaryAiService {
             ),
             "lightingMood" to Schema.string("Distinct lighting & color atmosphere for this frame"),
             "uniqueVisualAnchor" to Schema.string("The unique concrete focal subject depicted ONLY in this frame"),
-            "narrationText" to Schema.string("Rich documentary voiceover narration in the requested language"),
+            "narrationText" to Schema.string("Rich, multi-sentence broadcast documentary voiceover narration in the requested language matching the requested word count and duration"),
             "visualPrompt" to Schema.string("Detailed English art-direction prompt describing the exact unique scene, period architecture/clothing, shot framing, and lighting with NO modern objects or text"),
-            "durationSeconds" to Schema.integer("Scene duration in seconds (6 to 30) matching narration length"),
+            "durationSeconds" to Schema.integer("Scene duration in seconds (8 to 240) matching the full narration word count and target documentary length"),
             "reconstructionLabeled" to Schema.boolean("True whenever the visual is an AI historical reconstruction or dramatization"),
             "factStatus" to Schema.enumeration(
                 listOf("ESTABLISHED", "DISPUTED", "RECONSTRUCTION"),
@@ -253,10 +259,10 @@ class DocumentaryAiService {
     }
 
     private val primaryStoryboardModel by lazy {
-        buildJsonModel("gemini-4-hydrogen", ThinkingLevel.LOW, storyboardSchema, 8192)
+        buildJsonModel("gemini-4-hydrogen", ThinkingLevel.LOW, storyboardSchema, 16384)
     }
     private val fallbackStoryboardModel by lazy {
-        buildJsonModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, storyboardSchema, 8192)
+        buildJsonModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, storyboardSchema, 16384)
     }
 
     private val primarySceneRevisionModel by lazy {
@@ -347,12 +353,13 @@ class DocumentaryAiService {
         return "$stageLabel failed: $coreDetail"
     }
 
-    private suspend fun streamJsonWithFallback(
+    private suspend fun streamJsonObjectWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
         promptContent: Content
-    ): String {
+    ): JSONObject {
         // Attempt 1: Primary model streaming (preferred low-TTFT path)
+        var lastError: Exception? = null
         try {
             val result = withTimeout(PRIMARY_TIMEOUT_MS) {
                 val sb = StringBuilder()
@@ -361,20 +368,26 @@ class DocumentaryAiService {
                 }
                 sb.toString()
             }
-            if (result.isNotBlank()) return result
+            if (result.isNotBlank()) {
+                return JSONObject(extractCleanJson(result))
+            }
             Log.w(TAG, "Primary stream returned empty text; switching to fallback")
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
+            lastError = e
             Log.w(TAG, "Primary stream timed out after ${PRIMARY_TIMEOUT_MS}ms; switching to fallback", e)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: org.json.JSONException) {
+            lastError = e
+            Log.w(TAG, "Primary stream returned truncated/invalid JSON; switching to fallback", e)
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) throw e
+            lastError = e
             Log.w(TAG, "Primary stream hit recoverable error (${causeChainText(e)}); switching to fallback", e)
         }
 
         // Attempt 2: Fallback model streaming
-        var lastError: Exception? = null
         try {
             val result = withTimeout(FALLBACK_STREAM_TIMEOUT_MS) {
                 val sb = StringBuilder()
@@ -383,7 +396,9 @@ class DocumentaryAiService {
                 }
                 sb.toString()
             }
-            if (result.isNotBlank()) return result
+            if (result.isNotBlank()) {
+                return JSONObject(extractCleanJson(result))
+            }
             Log.w(TAG, "Fallback stream returned empty text; retrying unary HTTP request")
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
@@ -391,6 +406,9 @@ class DocumentaryAiService {
             Log.w(TAG, "Fallback stream timed out; attempting unary fallback", e)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: org.json.JSONException) {
+            lastError = e
+            Log.w(TAG, "Fallback stream returned truncated/invalid JSON; attempting unary HTTP request", e)
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) throw e
             lastError = e
@@ -399,15 +417,33 @@ class DocumentaryAiService {
 
         // Attempt 3: Unary generateContent() on fallback model to bypass mobile SSE framing drops
         return try {
-            withTimeout(FALLBACK_UNARY_TIMEOUT_MS) {
+            val text = withTimeout(FALLBACK_UNARY_TIMEOUT_MS) {
                 val response = fallback.generateContent(promptContent)
                 response.text.orEmpty()
             }
+            require(text.isNotBlank()) { "AI service returned an empty response." }
+            JSONObject(extractCleanJson(text))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Unary fallback also failed (${causeChainText(e)})", e)
             throw (if (e is UnknownException && lastError != null && lastError !is UnknownException) lastError else e)
+        }
+    }
+
+    private fun extractCleanJson(raw: String): String {
+        val trimmed = raw.trim()
+        val unwrapped = if (trimmed.startsWith("```")) {
+            trimmed.substringAfter('\n').substringBeforeLast("```").trim()
+        } else {
+            trimmed
+        }
+        val firstBrace = unwrapped.indexOf('{')
+        val lastBrace = unwrapped.lastIndexOf('}')
+        return if (firstBrace >= 0 && lastBrace > firstBrace) {
+            unwrapped.substring(firstBrace, lastBrace + 1)
+        } else {
+            unwrapped
         }
     }
 
@@ -431,10 +467,7 @@ class DocumentaryAiService {
             userSources = userSources,
             attachments = attachments
         )
-        val rawJson = streamJsonWithFallback(primaryResearchModel, fallbackResearchModel, prompt)
-        require(rawJson.isNotBlank()) { "AI research returned an empty response." }
-
-        val json = JSONObject(rawJson)
+        val json = streamJsonObjectWithFallback(primaryResearchModel, fallbackResearchModel, prompt)
         val sources = parseSourcesArray(json.optJSONArray("sources"))
         val timeline = parseTimelineArray(json.optJSONArray("timelineEvents"))
         ResearchResult(
@@ -533,14 +566,10 @@ class DocumentaryAiService {
         chapters: List<String>,
         durationMinutes: Int,
         outputFormat: OutputFormat,
-        userTranscript: String
+        userTranscript: String,
+        onBatchProgress: (completedBatches: Int, totalBatches: Int, status: String) -> Unit = { _, _, _ -> }
     ): List<DocumentaryScene> {
-        val targetFrames = when {
-            userTranscript.trim().split(Regex("\\s+")).size > 350 -> 12
-            durationMinutes <= 5 -> 8
-            durationMinutes <= 15 -> 10
-            else -> 12
-        }
+        val plan = computeTargetStoryboardPlan(durationMinutes, userTranscript)
         val scriptInput = userTranscript.ifBlank {
             buildString {
                 appendLine(research.logline)
@@ -560,15 +589,18 @@ class DocumentaryAiService {
             fullScript = scriptInput,
             verifiedSourcesSummary = research.sources.joinToString("; ") { "${it.title} (${it.authorOrOrigin}, ${it.year})" },
             disputedSummary = research.disputedAccounts.joinToString("; "),
-            targetFrameCount = targetFrames,
-            preferredTransition = null
+            targetFrameCount = plan.frameCount,
+            targetDurationMinutes = durationMinutes.coerceIn(1, 120),
+            preferredTransition = null,
+            onBatchProgress = onBatchProgress
         )
     }
 
     /**
      * Full-length AI Storyboard Creator:
      * Breaks down an entire documentary script into sequential, non-repeating video frames
-     * across safe AI batches so long scripts never hit token truncation or duplicate imagery.
+     * across safe AI batches so 5, 10, 15, 30, and 60-minute documentaries match the requested runtime
+     * without hitting token truncation or duplicate imagery.
      */
     suspend fun generateFullScriptStoryboard(
         title: String,
@@ -582,11 +614,17 @@ class DocumentaryAiService {
         verifiedSourcesSummary: String,
         disputedSummary: String,
         targetFrameCount: Int,
+        targetDurationMinutes: Int = 10,
         preferredTransition: TransitionMode?,
         onBatchProgress: (completedBatches: Int, totalBatches: Int, status: String) -> Unit = { _, _, _ -> }
     ): List<DocumentaryScene> = withContext(Dispatchers.IO) {
-        val totalFrames = targetFrameCount.coerceIn(4, 24)
-        val batchSize = 6
+        val totalFrames = targetFrameCount.coerceIn(4, 36)
+        val targetTotalSeconds = (targetDurationMinutes.coerceIn(1, 120) * 60)
+        val targetSecPerFrame = (targetTotalSeconds / totalFrames).coerceIn(10, 220)
+        // Calm documentary narration delivers ~130 words/min (~2.15 words/sec)
+        val targetWordsPerFrame = (targetSecPerFrame * 2.15f).toInt().coerceIn(26, 380)
+        // Keep batch size smaller for long-form multi-paragraph scenes so JSON never truncates
+        val batchSize = if (targetWordsPerFrame >= 65) 4 else 6
         val totalBatches = ((totalFrames + batchSize - 1) / batchSize).coerceAtLeast(1)
         val scriptSegments = splitScriptIntoSegments(fullScript, totalBatches)
 
@@ -598,12 +636,12 @@ class DocumentaryAiService {
             val startFrame = batchIdx * batchSize
             val countForBatch = minOf(batchSize, totalFrames - startFrame)
             val batchChapters = sliceChaptersForBatch(chapters, batchIdx, totalBatches)
-            val segmentText = scriptSegments.getOrElse(batchIdx) { fullScript.take(4000) }
+            val segmentText = scriptSegments.getOrElse(batchIdx) { fullScript.take(4500) }
 
             onBatchProgress(
                 batchIdx,
                 totalBatches,
-                "Designing unique storyboard frames ${startFrame + 1}–${startFrame + countForBatch} of $totalFrames..."
+                "Writing ${targetDurationMinutes}m script & storyboard frames ${startFrame + 1}–${startFrame + countForBatch} of $totalFrames..."
             )
 
             val transitionDirective = if (preferredTransition != null) {
@@ -620,12 +658,13 @@ class DocumentaryAiService {
             val prompt = content {
                 text(
                     """
-                    Create batch ${batchIdx + 1} of $totalBatches for a full-length, broadcast-grade documentary storyboard strictly following the script segment below.
+                    Create batch ${batchIdx + 1} of $totalBatches for a full-length, broadcast-grade ${targetDurationMinutes}-minute documentary storyboard strictly following the topic, research, and script segment below.
                     - Documentary Title: $title
                     - Topic: $topic
                     - Historical Period: $historicalPeriod
                     - Category Template: ${category.displayName} — ${category.editorialStyle}
                     - Output Format: ${outputFormat.displayName} (${outputFormat.ratioLabel})
+                    - Target Full Documentary Runtime: $targetDurationMinutes minutes (~$targetTotalSeconds seconds total across $totalFrames frames)
                     - Exact number of scenes to output in this batch: $countForBatch (frames ${startFrame + 1} through ${startFrame + countForBatch} of $totalFrames)
                     - Chapters covered in this batch: ${batchChapters.joinToString(" | ")}
                     - Narration Language: Write `narrationText` and `subtitleCue` strictly in ${narrationPreset.languageName} (${narrationPreset.voiceDirection}).
@@ -633,23 +672,22 @@ class DocumentaryAiService {
                     ${if (disputedSummary.isNotBlank()) "- Disputed Accounts: $disputedSummary" else ""}
                     $usedBlock
 
-                    SCRIPT SEGMENT FOR THIS BATCH (cover chronologically from start to end without skipping):
+                    RESEARCH & SCRIPT SEGMENT FOR THIS BATCH (cover chronologically with deep historical detail):
                     ${segmentText.take(6500)}
 
-                    STRICT ANTI-REPETITION & CONTINUITY RULES:
+                    STRICT FULL-LENGTH RUNTIME, DEPTH & ANTI-REPETITION RULES:
                     1. Return EXACTLY $countForBatch scenes in `scenes`.
-                    2. Every single frame MUST depict a 100% UNIQUE visual scene (`uniqueVisualAnchor`), distinct camera angle (`shotType`), distinct lighting (`lightingMood`), and varied `cameraMotion`. NEVER repeat the same location angle, object, or visual prompt twice.
-                    3. Write `visualPrompt` in rich English art direction tailored specifically to that frame's exact script lines, specifying period-accurate clothing, architecture, lens framing, and NO modern objects or overlaid text.
-                    4. Set `durationSeconds` realistically based on the narration word count (between 7 and 24 seconds).
-                    5. $transitionDirective
-                    6. Set `reconstructionLabeled = true` for all AI-generated historical reconstructions or dramatizations.
+                    2. FULL-LENGTH SCRIPT DEPTH (CRITICAL): Write substantial, deeply informative, multi-sentence broadcast narration in `narrationText` of approximately $targetWordsPerFrame words per scene (minimum ${(targetWordsPerFrame * 0.75f).toInt()} words) so each scene naturally spans ~$targetSecPerFrame seconds of calm documentary voiceover. NEVER write just one short sentence per scene.
+                    3. Set `durationSeconds` realistically around $targetSecPerFrame seconds (between ${(targetSecPerFrame * 0.75f).toInt().coerceAtLeast(8)} and ${(targetSecPerFrame * 1.35f).toInt().coerceAtMost(240)} seconds) to match the full spoken length of `narrationText`.
+                    4. Every single frame MUST depict a 100% UNIQUE visual scene (`uniqueVisualAnchor`), distinct camera angle (`shotType`), distinct lighting (`lightingMood`), and varied `cameraMotion`. NEVER repeat the same location angle, object, or visual prompt twice.
+                    5. Write `visualPrompt` in rich English art direction tailored specifically to that frame's exact script lines, specifying period-accurate clothing, architecture, lens framing, and NO modern objects or overlaid text.
+                    6. $transitionDirective
+                    7. Set `reconstructionLabeled = true` for all AI-generated historical reconstructions or dramatizations.
                     """.trimIndent()
                 )
             }
 
-            val rawJson = streamJsonWithFallback(primaryStoryboardModel, fallbackStoryboardModel, prompt)
-            require(rawJson.isNotBlank()) { "Storyboard batch ${batchIdx + 1} returned an empty response." }
-            val json = JSONObject(rawJson)
+            val json = streamJsonObjectWithFallback(primaryStoryboardModel, fallbackStoryboardModel, prompt)
             val arr = json.optJSONArray("scenes") ?: JSONArray()
             require(arr.length() > 0) { "Storyboard batch ${batchIdx + 1} contained no scenes." }
 
@@ -663,8 +701,13 @@ class DocumentaryAiService {
             }
         }
 
-        onBatchProgress(totalBatches, totalBatches, "Verifying frame uniqueness & smooth transitions...")
-        enforceUniqueStoryboardFrames(accumulatedScenes, historicalPeriod, preferredTransition)
+        onBatchProgress(totalBatches, totalBatches, "Verifying frame uniqueness, runtime pacing & smooth transitions...")
+        enforceUniqueStoryboardFrames(
+            scenes = accumulatedScenes,
+            historicalPeriod = historicalPeriod,
+            preferredTransition = preferredTransition,
+            targetTotalDurationSeconds = targetTotalSeconds
+        )
     }
 
     // --- STAGE 3: UNIQUE HISTORICAL VISUAL GENERATION (NANO BANANA 2.1) ---
@@ -717,7 +760,8 @@ class DocumentaryAiService {
         sceneIndex: Int
     ): Bitmap {
         var lastException: Exception? = null
-        repeat(2) { attempt ->
+        val maxAttempts = 3
+        repeat(maxAttempts) { attempt ->
             try {
                 return withTimeout(IMAGE_TIMEOUT_MS) {
                     val response = imageModel.generateContent(prompt)
@@ -727,19 +771,21 @@ class DocumentaryAiService {
                     part?.image ?: throw IllegalStateException("Image model returned no bitmap for frame ${sceneIndex + 1}.")
                 }
             } catch (e: CancellationException) {
-                if (e is TimeoutCancellationException && attempt == 0) {
+                if (e is TimeoutCancellationException && attempt < maxAttempts - 1) {
                     currentCoroutineContext().ensureActive()
                     lastException = e
-                    Log.w(TAG, "Frame ${sceneIndex + 1} timed out on attempt 1; retrying once...")
-                    delay(1500L)
+                    val backoffMs = 2000L * (attempt + 1)
+                    Log.w(TAG, "Frame ${sceneIndex + 1} timed out on attempt ${attempt + 1}; retrying in ${backoffMs}ms...")
+                    delay(backoffMs)
                 } else {
                     throw e
                 }
             } catch (e: Exception) {
-                if (attempt == 0 && isTransientAiFailure(e)) {
+                if (attempt < maxAttempts - 1 && isTransientAiFailure(e)) {
                     lastException = e
-                    Log.w(TAG, "Frame ${sceneIndex + 1} hit transient error; retrying once after backoff", e)
-                    delay(1800L)
+                    val backoffMs = 2200L * (attempt + 1)
+                    Log.w(TAG, "Frame ${sceneIndex + 1} hit transient error on attempt ${attempt + 1}; retrying after ${backoffMs}ms", e)
+                    delay(backoffMs)
                 } else {
                     throw e
                 }
@@ -783,9 +829,7 @@ class DocumentaryAiService {
                 """.trimIndent()
             )
         }
-        val rawJson = streamJsonWithFallback(primaryQcModel, fallbackQcModel, prompt)
-        require(rawJson.isNotBlank()) { "Quality control audit returned empty response." }
-        val json = JSONObject(rawJson)
+        val json = streamJsonObjectWithFallback(primaryQcModel, fallbackQcModel, prompt)
         val checksArr = json.optJSONArray("checks") ?: JSONArray()
         val checks = (0 until checksArr.length()).map { i ->
             val obj = checksArr.getJSONObject(i)
@@ -831,9 +875,8 @@ class DocumentaryAiService {
                 """.trimIndent()
             )
         }
-        val rawJson = streamJsonWithFallback(primarySceneRevisionModel, fallbackSceneRevisionModel, prompt)
-        require(rawJson.isNotBlank()) { "Scene revision returned an empty response." }
-        val revised = parseSceneObject(JSONObject(rawJson), scene.orderIndex, null)
+        val revisedJson = streamJsonObjectWithFallback(primarySceneRevisionModel, fallbackSceneRevisionModel, prompt)
+        val revised = parseSceneObject(revisedJson, scene.orderIndex, null)
         revised.copy(
             id = scene.id,
             userId = scene.userId,
@@ -846,16 +889,53 @@ class DocumentaryAiService {
     // --- ANTI-REPETITION & SCRIPT SPLITTING HELPERS ---
 
     companion object {
+        fun computeTargetStoryboardPlan(
+            durationMinutes: Int,
+            userTranscript: String = ""
+        ): StoryboardPlan {
+            val safeMinutes = durationMinutes.coerceIn(1, 120)
+            val targetTotalSeconds = safeMinutes * 60
+            val baseFrames = when {
+                safeMinutes <= 2 -> 6
+                safeMinutes <= 5 -> 10
+                safeMinutes <= 10 -> 16
+                safeMinutes <= 15 -> 20
+                safeMinutes <= 30 -> 28
+                else -> 36
+            }
+            val transcriptWords = userTranscript.trim()
+                .split(Regex("\\s+"))
+                .count { it.isNotBlank() }
+            val frameCount = if (transcriptWords > 400) {
+                (transcriptWords / 80).coerceIn(baseFrames, 36)
+            } else {
+                baseFrames
+            }
+            val targetSecPerFrame = (targetTotalSeconds / frameCount).coerceIn(10, 220)
+            val targetWordsPerFrame = (targetSecPerFrame * 2.15f).toInt().coerceIn(26, 380)
+            return StoryboardPlan(
+                frameCount = frameCount,
+                targetSecondsPerFrame = targetSecPerFrame,
+                targetWordsPerFrame = targetWordsPerFrame
+            )
+        }
+
         internal fun enforceUniqueStoryboardFrames(
             scenes: List<DocumentaryScene>,
             historicalPeriod: String,
-            preferredTransition: TransitionMode?
+            preferredTransition: TransitionMode?,
+            targetTotalDurationSeconds: Int = 0
         ): List<DocumentaryScene> {
             val result = mutableListOf<DocumentaryScene>()
             val seenPromptTokens = mutableListOf<Set<String>>()
             val allStyles = HistoricalVisualStyle.entries
             val allMotions = CameraMotion.entries
             val allTransitions = TransitionMode.entries
+            val targetPerFrameSec = if (targetTotalDurationSeconds > 0 && scenes.isNotEmpty()) {
+                (targetTotalDurationSeconds.toFloat() / scenes.size.toFloat()).toInt().coerceIn(8, 220)
+            } else {
+                0
+            }
 
             scenes.forEachIndexed { idx, scene ->
                 val prev = result.lastOrNull()
@@ -909,12 +989,19 @@ class DocumentaryAiService {
                 }
                 seenPromptTokens.add(tokenizeForSimilarity(uniquePrompt))
 
-                // Calculate script-matched duration (~2.4 words/sec) so full-length video stays synced
+                // Calculate script-matched duration (~2.15 words/sec for calm documentary voiceover)
+                // without crushing 10/15/30+ minute documentaries down to 1-2 minutes.
                 val wordCount = scene.narrationText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
-                val computedDuration = if (wordCount >= 12) {
-                    (wordCount / 2.4f).toInt().coerceIn(6, 30)
+                val spokenDuration = if (wordCount >= 12) {
+                    (wordCount / 2.15f).toInt().coerceIn(8, 240)
                 } else {
-                    scene.durationSeconds.coerceIn(6, 30)
+                    scene.durationSeconds.coerceIn(8, 240)
+                }
+                val computedDuration = if (targetPerFrameSec > 0) {
+                    val minForTarget = (targetPerFrameSec * 0.85f).toInt().coerceIn(8, 220)
+                    maxOf(spokenDuration, scene.durationSeconds.coerceIn(8, 240), minForTarget).coerceIn(8, 240)
+                } else {
+                    maxOf(spokenDuration, scene.durationSeconds.coerceIn(8, 240)).coerceIn(8, 240)
                 }
 
                 result.add(
@@ -1046,7 +1133,7 @@ class DocumentaryAiService {
             visualStyle = validStyle,
             narrationText = narration,
             visualPrompt = enrichedPrompt,
-            durationSeconds = obj.optInt("durationSeconds", 12).coerceIn(6, 30),
+            durationSeconds = obj.optInt("durationSeconds", 30).coerceIn(6, 240),
             reconstructionLabeled = obj.optBoolean("reconstructionLabeled", true),
             factStatus = validStatus,
             dateLabel = obj.optString("dateLabel", ""),

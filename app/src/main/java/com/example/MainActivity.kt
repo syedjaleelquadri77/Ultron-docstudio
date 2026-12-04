@@ -172,6 +172,15 @@ private fun AuthenticatedStudioShell(
                 viewModel.updateActiveProjectSettings(grade, sound, narration)
             },
             onExportDocumentary = { viewModel.exportDocumentary(context) },
+            onStitchFinalVideo = { selectedScenes, options ->
+                viewModel.exportDocumentary(context, selectedScenes, options)
+            },
+            onUpdateSceneDuration = { scene, durationSec ->
+                viewModel.updateSceneDuration(scene, durationSec)
+            },
+            onApplyTransitionToAll = { transition ->
+                viewModel.applyTransitionToAllScenes(transition)
+            },
             onBuildStoryboardFromScript = { script, frameCount, transition, autoRender ->
                 viewModel.buildStoryboardFromScript(context, script, frameCount, transition, autoRender)
             },
@@ -184,6 +193,9 @@ private fun AuthenticatedStudioShell(
             onMoveScene = { idx, delta -> viewModel.moveSceneOrder(idx, delta) },
             onDeleteScene = { scene -> viewModel.deleteSceneFrame(context, scene) },
             onRegenerateVisual = { scene -> viewModel.regenerateSceneVisual(context, scene) },
+            onSaveCustomSceneImage = { scene, uri, filePath, editSpec, keepRecLabel, onDone ->
+                viewModel.saveCustomSceneImage(context, scene, uri, filePath, editSpec, keepRecLabel, onDone)
+            },
             onReviseWithAi = { scene, note, regen -> viewModel.reviseSceneWithAi(context, scene, note, regen) },
             onSaveManualEdit = { scene, title, narration, prompt, date, loc, rec ->
                 viewModel.saveManualSceneEdit(scene, title, narration, prompt, date, loc, rec)

@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -75,7 +76,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -93,6 +96,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.media.DocumentaryAudioEngine
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryCategory
 import com.example.model.NarrationPreset
@@ -131,10 +135,25 @@ fun CreateDocumentaryScreen(
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val auditionEngine = remember(context) { DocumentaryAudioEngine(context) }
+    DisposableEffect(auditionEngine) {
+        onDispose { auditionEngine.release() }
+    }
+
     var showTranscriptField by remember { mutableStateOf(draft.transcript.isNotBlank()) }
     var showStructureEditor by remember { mutableStateOf(false) }
     var sourceInput by remember { mutableStateOf("") }
     var newChapterInput by remember { mutableStateOf("") }
+    var voiceFilterTab by remember {
+        mutableIntStateOf(
+            when {
+                draft.narrationPreset.languageTag.startsWith("hi", ignoreCase = true) -> 1
+                draft.narrationPreset.languageTag.startsWith("en", ignoreCase = true) && draft.narrationPreset.isMale -> 0
+                else -> 2
+            }
+        )
+    }
 
     // Zero-permission Android Photo Picker for reference images & videos (Play Policy compliant)
     val mediaPickerLauncher = rememberLauncherForActivityResult(
@@ -392,18 +411,61 @@ fun CreateDocumentaryScreen(
                 }
             }
 
-            // 4. CINEMATIC & MULTILINGUAL NARRATION PRESETS
+            // 4. CINEMATIC & MULTILINGUAL NARRATION PRESETS (FREE HINDI & ENGLISH MALE VOICES)
             item {
+                val visiblePresets = when (voiceFilterTab) {
+                    0 -> NarrationPreset.englishMalePresets
+                    1 -> NarrationPreset.hindiMalePresets
+                    else -> NarrationPreset.entries
+                }
                 StudioSectionCard(
-                    title = "3. Cinematic Documentary Narration",
-                    subtitle = "${draft.narrationPreset.languageName} • ${draft.narrationPreset.voiceDirection}",
+                    title = "3. Free Male AI Documentary Voices",
+                    subtitle = "${draft.narrationPreset.displayName} (${draft.narrationPreset.languageName}) — ${draft.narrationPreset.voiceDirection}",
                     icon = Icons.Filled.RecordVoiceOver
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("English Male", "Hindi Male (हिन्दी)", "All Voices").forEachIndexed { idx, label ->
+                                FilterChip(
+                                    selected = voiceFilterTab == idx,
+                                    onClick = { voiceFilterTab = idx },
+                                    label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier.testTag("create_voice_filter_$idx")
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { auditionEngine.auditionVoice(draft.narrationPreset) },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("create_test_voice_button")
+                        ) {
+                            Icon(Icons.Filled.VolumeUp, contentDescription = "Test voice", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Test Voice", maxLines = 1, softWrap = false)
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        NarrationPreset.entries.forEach { preset ->
+                        visiblePresets.forEach { preset ->
                             FilterChip(
                                 selected = draft.narrationPreset == preset,
                                 onClick = { onSelectNarration(preset) },

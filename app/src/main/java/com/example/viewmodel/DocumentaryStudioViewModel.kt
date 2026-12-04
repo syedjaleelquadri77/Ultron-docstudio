@@ -10,6 +10,9 @@ import com.example.ai.DocumentaryAiService
 import com.example.data.DocumentaryRepository
 import com.example.media.DocumentaryExportEngine
 import com.example.media.ExportArtifacts
+import com.example.media.SceneImageEditSpec
+import com.example.media.SceneImageEditorEngine
+import com.example.media.VideoStitchOptions
 import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DEFAULT_DOCUMENTARY_CHAPTERS
@@ -29,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -56,7 +60,7 @@ data class CreationDraft(
     val topic: String = "",
     val transcript: String = "",
     val category: DocumentaryCategory = DocumentaryCategory.HISTORICAL,
-    val narrationPreset: NarrationPreset = NarrationPreset.DEEP_MALE,
+    val narrationPreset: NarrationPreset = NarrationPreset.CALM_MALE_ENGLISH,
     val durationMinutes: Int = 10,
     val customDurationMode: Boolean = false,
     val outputFormat: OutputFormat = OutputFormat.YOUTUBE_16_9,
@@ -169,11 +173,13 @@ class DocumentaryStudioViewModel(
     private var productionJob: Job? = null
     private var storyboardCreatorJob: Job? = null
 
-    fun openProject(docId: String) {
+    fun openProject(docId: String, preserveSceneErrors: Boolean = false) {
         _selectedProjectId.value = docId
         _exportState.value = ExportUiState()
         _storyboardCreatorState.value = StoryboardCreatorUiState()
-        _sceneErrors.value = emptyMap()
+        if (!preserveSceneErrors) {
+            _sceneErrors.value = emptyMap()
+        }
     }
 
     fun closeProject() {
@@ -336,7 +342,7 @@ class DocumentaryStudioViewModel(
                 completed.add(ProductionStage.RESEARCH)
 
                 // Stage 2, 3 & 4: Full-Length Script-Matched Storyboard & Multilingual Narration
-                report(ProductionStage.SCRIPT, "Writing structured documentary script across ${currentDraft.chapters.size} chapters...", 0.22f)
+                report(ProductionStage.SCRIPT, "Writing full ${currentDraft.durationMinutes}-minute documentary script across ${currentDraft.chapters.size} chapters...", 0.16f)
                 val generatedScenes = aiService.generateStoryboard(
                     topic = effectiveTopic,
                     research = research,
@@ -345,10 +351,19 @@ class DocumentaryStudioViewModel(
                     chapters = currentDraft.chapters,
                     durationMinutes = currentDraft.durationMinutes,
                     outputFormat = currentDraft.outputFormat,
-                    userTranscript = currentDraft.transcript
+                    userTranscript = currentDraft.transcript,
+                    onBatchProgress = { doneBatches, totalBatches, msg ->
+                        val frac = 0.16f + 0.18f * (doneBatches.toFloat() / totalBatches.coerceAtLeast(1).toFloat())
+                        report(ProductionStage.SCRIPT, msg, frac)
+                    }
                 )
                 completed.add(ProductionStage.SCRIPT)
-                report(ProductionStage.STORYBOARD, "Assembling ${generatedScenes.size} unique storyboard frames with smooth transitions...", 0.34f)
+                val plannedTotalSec = generatedScenes.sumOf { it.durationSeconds }
+                report(
+                    ProductionStage.STORYBOARD,
+                    "Assembling ${generatedScenes.size} unique frames (~${plannedTotalSec / 60}m ${plannedTotalSec % 60}s) with smooth transitions...",
+                    0.36f
+                )
                 completed.add(ProductionStage.STORYBOARD)
 
                 report(
@@ -400,6 +415,7 @@ class DocumentaryStudioViewModel(
                 val totalScenes = generatedScenes.size.coerceAtLeast(1)
 
                 generatedScenes.forEachIndexed { idx, scene ->
+                    if (idx > 0) delay(750L) // Polite pacing avoids 429 burst throttling across long documentaries
                     report(
                         ProductionStage.VISUAL_GENERATION,
                         "Generating unique visual frame ${idx + 1}/$totalScenes: ${scene.sceneTitle}...",
@@ -475,7 +491,10 @@ class DocumentaryStudioViewModel(
 
                 _productionProgress.value = ProductionProgress(active = false, completedStages = completed)
                 _draft.update { it.copy(topic = "", transcript = "", userSources = emptyList(), attachments = emptyList()) }
-                openProject(docId)
+                openProject(docId, preserveSceneErrors = mappedErrors.isNotEmpty())
+                if (mappedErrors.isNotEmpty()) {
+                    _userBannerMessage.value = "${scenesWithVisuals.size - mappedErrors.size}/${scenesWithVisuals.size} frames rendered. Open Storyboard to retry missing frames or upload custom photos."
+                }
                 onReadyToOpen(docId)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Documentary production timed out during $activeStageLabel", e)
@@ -543,11 +562,11 @@ class DocumentaryStudioViewModel(
 
         storyboardCreatorJob?.cancel()
         storyboardCreatorJob = viewModelScope.launch {
-            val safeFrameCount = targetFrameCount.coerceIn(4, 24)
+            val safeFrameCount = targetFrameCount.coerceIn(4, 36)
             _storyboardCreatorState.value = StoryboardCreatorUiState(
                 running = true,
                 progress = 0.04f,
-                statusText = "Analyzing full script & planning $safeFrameCount unique video frames...",
+                statusText = "Analyzing full script & planning $safeFrameCount unique frames (~${project.durationMinutes}m)...",
                 completedFrames = 0,
                 totalFrames = safeFrameCount
             )
@@ -571,6 +590,7 @@ class DocumentaryStudioViewModel(
                     verifiedSourcesSummary = sourcesSummary,
                     disputedSummary = disputedSummary,
                     targetFrameCount = safeFrameCount,
+                    targetDurationMinutes = project.durationMinutes.coerceIn(1, 120),
                     preferredTransition = preferredTransition,
                     onBatchProgress = { doneBatches, totalBatches, msg ->
                         val frac = 0.06f + 0.24f * (doneBatches.toFloat() / totalBatches.coerceAtLeast(1).toFloat())
@@ -613,6 +633,7 @@ class DocumentaryStudioViewModel(
                     var failedCount = 0
 
                     plannedFrames.forEachIndexed { idx, scene ->
+                        if (idx > 0) delay(750L)
                         val sceneId = savedSceneIds.getOrNull(idx) ?: return@forEachIndexed
                         _busySceneIds.update { it + sceneId }
                         _storyboardCreatorState.update {
@@ -715,6 +736,7 @@ class DocumentaryStudioViewModel(
             var generatedCount = 0
             try {
                 missing.forEachIndexed { i, scene ->
+                    if (i > 0) delay(750L)
                     _busySceneIds.update { it + scene.id }
                     _sceneErrors.update { it - scene.id }
                     _storyboardCreatorState.update {
@@ -790,6 +812,35 @@ class DocumentaryStudioViewModel(
                 sceneId = scene.id,
                 updates = mapOf("transitionStyle" to encoded)
             )
+        }
+    }
+
+    fun updateSceneDuration(scene: DocumentaryScene, durationSeconds: Int) {
+        val project = activeProject.value ?: return
+        val clamped = durationSeconds.coerceIn(4, 240)
+        viewModelScope.launch {
+            repository.updateScene(
+                docId = project.id,
+                sceneId = scene.id,
+                updates = mapOf("durationSeconds" to clamped)
+            )
+        }
+    }
+
+    fun applyTransitionToAllScenes(transition: TransitionMode) {
+        val project = activeProject.value ?: return
+        val scenes = activeScenes.value
+        if (scenes.isEmpty()) return
+        viewModelScope.launch {
+            scenes.forEach { scene ->
+                val encoded = DocumentaryScene.encodeTransitionAndMotion(transition, scene.cameraMotion())
+                repository.updateScene(
+                    docId = project.id,
+                    sceneId = scene.id,
+                    updates = mapOf("transitionStyle" to encoded)
+                )
+            }
+            _userBannerMessage.value = "Applied ${transition.displayName} across all ${scenes.size} connected scenes."
         }
     }
 
@@ -965,6 +1016,62 @@ class DocumentaryStudioViewModel(
         }
     }
 
+    fun saveCustomSceneImage(
+        context: Context,
+        scene: DocumentaryScene,
+        sourceUri: Uri?,
+        sourceFilePath: String?,
+        spec: SceneImageEditSpec,
+        keepReconstructionLabel: Boolean,
+        onComplete: () -> Unit = {}
+    ) {
+        val project = activeProject.value ?: return
+        viewModelScope.launch {
+            _busySceneIds.update { it + scene.id }
+            _sceneErrors.update { it - scene.id }
+            try {
+                val savedPath = SceneImageEditorEngine.processAndSaveSceneImage(
+                    context = context,
+                    docId = project.id,
+                    sceneIndex = scene.orderIndex,
+                    sourceUri = sourceUri,
+                    sourceFilePath = sourceFilePath,
+                    spec = spec
+                )
+                val oldPath = scene.localImagePath
+                repository.updateScene(
+                    docId = project.id,
+                    sceneId = scene.id,
+                    updates = mapOf(
+                        "localImagePath" to savedPath.take(500),
+                        "reconstructionLabeled" to keepReconstructionLabel
+                    )
+                ).onSuccess {
+                    if (oldPath.isNotBlank() && oldPath != savedPath) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { File(oldPath).delete() }
+                        }
+                    }
+                    _userBannerMessage.value = "Saved custom edited image for Frame ${scene.orderIndex + 1}."
+                    onComplete()
+                }.onFailure { err ->
+                    _sceneErrors.update {
+                        it + (scene.id to (err.localizedMessage ?: "Failed to save custom image to Firestore."))
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Custom image save failed for scene ${scene.id}", e)
+                _sceneErrors.update {
+                    it + (scene.id to (e.localizedMessage ?: "Failed to process custom image."))
+                }
+            } finally {
+                _busySceneIds.update { it - scene.id }
+            }
+        }
+    }
+
     fun rerunQualityControlAudit() {
         val project = activeProject.value ?: return
         val scenes = activeScenes.value
@@ -1009,20 +1116,29 @@ class DocumentaryStudioViewModel(
         }
     }
 
-    fun exportDocumentary(context: Context) {
+    fun exportDocumentary(
+        context: Context,
+        selectedScenes: List<DocumentaryScene> = activeScenes.value,
+        options: VideoStitchOptions = VideoStitchOptions()
+    ) {
         val project = activeProject.value ?: return
-        val scenes = activeScenes.value
-        if (scenes.isEmpty()) {
-            _userBannerMessage.value = "No scenes available to render."
+        val scenesToStitch = selectedScenes.ifEmpty { activeScenes.value }
+        if (scenesToStitch.isEmpty()) {
+            _userBannerMessage.value = "Connect at least one scene to make the final video."
             return
         }
         viewModelScope.launch {
-            _exportState.value = ExportUiState(exporting = true, progress = 0.04f, statusText = "Initializing 24fps H.264 cinema encoder...")
+            _exportState.value = ExportUiState(
+                exporting = true,
+                progress = 0.04f,
+                statusText = "Initializing 24fps H.264 stitcher for ${scenesToStitch.size} connected scenes..."
+            )
             try {
                 val artifacts = DocumentaryExportEngine.exportFullDocumentaryPackage(
                     context = context,
                     project = project,
-                    scenes = scenes,
+                    scenes = scenesToStitch,
+                    options = options,
                     onProgress = { fraction, msg ->
                         _exportState.update { it.copy(progress = fraction, statusText = msg) }
                     }
@@ -1034,9 +1150,10 @@ class DocumentaryStudioViewModel(
                 _exportState.value = ExportUiState(
                     exporting = false,
                     progress = 1f,
-                    statusText = "Full-length 24fps MP4 with smooth transitions, SRT subtitles & screenplay ready.",
+                    statusText = "Final single MP4 stitched from ${scenesToStitch.size} scenes with smooth transitions & synced voiceover.",
                     artifacts = artifacts
                 )
+                _userBannerMessage.value = "Final stitched video ready (${scenesToStitch.size} scenes)."
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
