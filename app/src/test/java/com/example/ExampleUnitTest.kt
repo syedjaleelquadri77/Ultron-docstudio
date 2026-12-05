@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.ai.DocumentaryAiService
+import com.example.ai.ScriptAutoSuggestEngine
 import com.example.media.DocumentaryExportEngine
 import com.example.media.NarrationPronunciationNormalizer
 import com.example.media.NarrationTrackMuxer
@@ -21,6 +22,7 @@ import com.example.model.SoundscapePreset
 import com.example.model.TransitionMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -326,5 +328,41 @@ class ExampleUnitTest {
         val chunks = NarrationTrackMuxer.groupSentencesIntoTtsChunks(longSentences, maxChars = 400)
         assertTrue(chunks.size >= 4)
         assertTrue(chunks.all { it.length <= 400 })
+    }
+
+    @Test
+    fun scriptAutoSuggestEngine_matchesLanguageVoiceCategoryDurationAndChapters() {
+        val hindiScript = """
+            [प्रारंभ: बगदाद का स्वर्ण युग]
+            आठवीं और नौवीं शताब्दी में बगदाद इस्लामिक खिलाफत और विज्ञान का सबसे बड़ा केंद्र था।
+            [ज्ञान का मंदिर]
+            यहाँ विद्वानों ने प्राचीन पांडुलिपियों का अनुवाद और गहन शोध किया।
+            [ऐतिहासिक विरासत]
+            इस अध्ययन और प्रमाण ने पूरी दुनिया के इतिहास को नई दिशा दी।
+        """.trimIndent()
+        val hindiSuggestion = ScriptAutoSuggestEngine.analyzeInstant(
+            topic = "बगदाद और इस्लामिक इतिहास (15 min)",
+            script = hindiScript
+        )
+        assertNotNull(hindiSuggestion)
+        assertEquals("Hindi", hindiSuggestion!!.detectedLanguage)
+        assertEquals(DocumentaryCategory.ISLAMIC_HISTORY, hindiSuggestion.category)
+        assertTrue(hindiSuggestion.narrationPreset in NarrationPreset.hindiMalePresets)
+        assertEquals(15, hindiSuggestion.durationMinutes)
+        assertEquals(OutputFormat.YOUTUBE_16_9, hindiSuggestion.outputFormat)
+        assertEquals(3, hindiSuggestion.suggestedChapters.size)
+
+        val warScript = "In 1815, the decisive military battle and siege at Waterloo reshaped European empires. " +
+            "Soldiers, artillery, and cavalry clashed on the frontline across muddy hills in a dramatic war campaign."
+        val warSuggestion = ScriptAutoSuggestEngine.analyzeInstant(
+            topic = "The Battle of Waterloo",
+            script = warScript
+        )
+        assertNotNull(warSuggestion)
+        assertEquals("English", warSuggestion!!.detectedLanguage)
+        assertEquals(DocumentaryCategory.WAR_HISTORY, warSuggestion.category)
+        assertEquals(NarrationPreset.DRAMATIC_CINEMATIC, warSuggestion.narrationPreset)
+        assertEquals(TransitionMode.MAP_WIPE, warSuggestion.preferredTransition)
+        assertEquals(OutputFormat.SHORTS_9_16, warSuggestion.outputFormat)
     }
 }

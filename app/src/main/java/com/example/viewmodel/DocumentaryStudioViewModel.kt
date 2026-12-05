@@ -7,6 +7,8 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.DocumentaryAiService
+import com.example.ai.ScriptAutoSuggestEngine
+import com.example.ai.ScriptProductionSuggestion
 import com.example.data.DocumentaryRepository
 import com.example.media.DocumentaryExportEngine
 import com.example.media.ExportArtifacts
@@ -170,8 +172,18 @@ class DocumentaryStudioViewModel(
     private val _userBannerMessage = MutableStateFlow<String?>(null)
     val userBannerMessage: StateFlow<String?> = _userBannerMessage.asStateFlow()
 
+    private val _scriptSuggestion = MutableStateFlow<ScriptProductionSuggestion?>(null)
+    val scriptSuggestion: StateFlow<ScriptProductionSuggestion?> = _scriptSuggestion.asStateFlow()
+
+    private val _autoSuggestEnabled = MutableStateFlow(true)
+    val autoSuggestEnabled: StateFlow<Boolean> = _autoSuggestEnabled.asStateFlow()
+
+    private val _aiSuggesting = MutableStateFlow(false)
+    val aiSuggesting: StateFlow<Boolean> = _aiSuggesting.asStateFlow()
+
     private var productionJob: Job? = null
     private var storyboardCreatorJob: Job? = null
+    private var aiSuggestJob: Job? = null
 
     fun openProject(docId: String, preserveSceneErrors: Boolean = false) {
         _selectedProjectId.value = docId
@@ -196,8 +208,96 @@ class DocumentaryStudioViewModel(
 
     // --- CREATION DRAFT MUTATIONS ---
 
-    fun updateTopic(value: String) = _draft.update { it.copy(topic = value.take(500)) }
-    fun updateTranscript(value: String) = _draft.update { it.copy(transcript = value.take(20000)) }
+    fun updateTopic(value: String) {
+        _draft.update { it.copy(topic = value.take(500)) }
+        recomputeInstantSuggestion()
+    }
+
+    fun updateTranscript(value: String) {
+        _draft.update { it.copy(transcript = value.take(20000)) }
+        recomputeInstantSuggestion()
+    }
+
+    fun setAutoSuggestEnabled(enabled: Boolean) {
+        _autoSuggestEnabled.value = enabled
+        if (enabled) {
+            val current = _scriptSuggestion.value ?: ScriptAutoSuggestEngine.analyzeInstant(
+                _draft.value.topic,
+                _draft.value.transcript
+            )
+            if (current != null) {
+                _scriptSuggestion.value = current
+                applySuggestionToDraft(current, fillEmptyTopic = false)
+            }
+        }
+    }
+
+    fun applyScriptSuggestion(suggestion: ScriptProductionSuggestion, notifyUser: Boolean = true) {
+        _scriptSuggestion.value = suggestion
+        applySuggestionToDraft(suggestion, fillEmptyTopic = true)
+        if (notifyUser) {
+            _userBannerMessage.value = "Applied script settings: ${suggestion.category.shortName} • ${suggestion.narrationPreset.displayName.substringBefore(" —")} • ${suggestion.durationMinutes}m"
+        }
+    }
+
+    fun runAiScriptAutoSuggest() {
+        val current = _draft.value
+        val combinedLen = current.topic.trim().length + current.transcript.trim().length
+        if (combinedLen < 12) {
+            _userBannerMessage.value = "Enter a topic or paste your script first so AI can suggest matching settings."
+            return
+        }
+        aiSuggestJob?.cancel()
+        aiSuggestJob = viewModelScope.launch {
+            _aiSuggesting.value = true
+            try {
+                val aiSuggestion = aiService.suggestProductionSettingsFromScript(
+                    topic = current.topic,
+                    script = current.transcript
+                )
+                _scriptSuggestion.value = aiSuggestion
+                applySuggestionToDraft(aiSuggestion, fillEmptyTopic = true)
+                _userBannerMessage.value = "AI matched category, voice, runtime, LUT & chapters to your script."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI script auto-suggest failed", e)
+                _userBannerMessage.value = aiService.formatDetailedAiError(e, "AI Script Auto-Suggest")
+            } finally {
+                _aiSuggesting.value = false
+            }
+        }
+    }
+
+    private fun recomputeInstantSuggestion() {
+        val current = _draft.value
+        val suggestion = ScriptAutoSuggestEngine.analyzeInstant(current.topic, current.transcript)
+        _scriptSuggestion.value = suggestion
+        if (suggestion != null && _autoSuggestEnabled.value) {
+            applySuggestionToDraft(suggestion, fillEmptyTopic = false)
+        }
+    }
+
+    private fun applySuggestionToDraft(suggestion: ScriptProductionSuggestion, fillEmptyTopic: Boolean) {
+        val standardDurations = setOf(5, 10, 15, 30, 60)
+        _draft.update { state ->
+            state.copy(
+                topic = if (fillEmptyTopic && state.topic.isBlank() && suggestion.suggestedTopic.isNotBlank()) {
+                    suggestion.suggestedTopic.take(500)
+                } else {
+                    state.topic
+                },
+                category = suggestion.category,
+                narrationPreset = suggestion.narrationPreset,
+                durationMinutes = suggestion.durationMinutes.coerceIn(1, 120),
+                customDurationMode = suggestion.durationMinutes !in standardDurations,
+                outputFormat = suggestion.outputFormat,
+                colorGrade = suggestion.colorGrade,
+                soundscape = suggestion.soundscape,
+                chapters = if (suggestion.suggestedChapters.size >= 2) suggestion.suggestedChapters else state.chapters
+            )
+        }
+    }
 
     fun selectCategory(category: DocumentaryCategory) = _draft.update {
         it.copy(
@@ -287,9 +387,18 @@ class DocumentaryStudioViewModel(
                 }
             }
             if (added.isNotEmpty()) {
-                _draft.update {
-                    it.copy(attachments = (it.attachments + added).take(8))
+                val firstTextScript = added.firstNotNullOfOrNull { it.extractedText }
+                _draft.update { state ->
+                    state.copy(
+                        attachments = (state.attachments + added).take(8),
+                        transcript = if (state.transcript.isBlank() && !firstTextScript.isNullOrBlank()) {
+                            firstTextScript.take(20000)
+                        } else {
+                            state.transcript
+                        }
+                    )
                 }
+                recomputeInstantSuggestion()
             }
         }
     }
@@ -491,6 +600,7 @@ class DocumentaryStudioViewModel(
 
                 _productionProgress.value = ProductionProgress(active = false, completedStages = completed)
                 _draft.update { it.copy(topic = "", transcript = "", userSources = emptyList(), attachments = emptyList()) }
+                _scriptSuggestion.value = null
                 openProject(docId, preserveSceneErrors = mappedErrors.isNotEmpty())
                 if (mappedErrors.isNotEmpty()) {
                     _userBannerMessage.value = "${scenesWithVisuals.size - mappedErrors.size}/${scenesWithVisuals.size} frames rendered. Open Storyboard to retry missing frames or upload custom photos."

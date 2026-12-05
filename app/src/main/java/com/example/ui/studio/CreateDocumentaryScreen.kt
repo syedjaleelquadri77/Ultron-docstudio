@@ -77,6 +77,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +97,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ai.ScriptProductionSuggestion
 import com.example.media.DocumentaryAudioEngine
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryCategory
@@ -113,6 +115,12 @@ import kotlin.math.roundToInt
 fun CreateDocumentaryScreen(
     draft: CreationDraft,
     productionProgress: ProductionProgress,
+    scriptSuggestion: ScriptProductionSuggestion? = null,
+    autoSuggestEnabled: Boolean = true,
+    aiSuggesting: Boolean = false,
+    onToggleAutoSuggest: (Boolean) -> Unit = {},
+    onApplyScriptSuggestion: (ScriptProductionSuggestion) -> Unit = {},
+    onRunAiAutoSuggest: () -> Unit = {},
     onTopicChange: (String) -> Unit,
     onTranscriptChange: (String) -> Unit,
     onSelectCategory: (DocumentaryCategory) -> Unit,
@@ -153,6 +161,15 @@ fun CreateDocumentaryScreen(
                 else -> 2
             }
         )
+    }
+
+    // Automatically sync the voice tab whenever script auto-suggestion selects Hindi/English/Other voice
+    LaunchedEffect(draft.narrationPreset) {
+        voiceFilterTab = when {
+            draft.narrationPreset.languageTag.startsWith("hi", ignoreCase = true) -> 1
+            draft.narrationPreset.languageTag.startsWith("en", ignoreCase = true) && draft.narrationPreset.isMale -> 0
+            else -> 2
+        }
     }
 
     // Zero-permission Android Photo Picker for reference images & videos (Play Policy compliant)
@@ -379,6 +396,21 @@ fun CreateDocumentaryScreen(
                         }
                     }
                 }
+            }
+
+            // 2B. AUTOMATIC SCRIPT-BASED PRODUCTION SUGGESTIONS CARD
+            item {
+                ScriptAutoSuggestCard(
+                    suggestion = scriptSuggestion,
+                    hasInput = (draft.topic.trim().length + draft.transcript.trim().length) >= 12,
+                    autoSuggestEnabled = autoSuggestEnabled,
+                    aiSuggesting = aiSuggesting,
+                    onToggleAutoSuggest = onToggleAutoSuggest,
+                    onApplyAll = {
+                        scriptSuggestion?.let(onApplyScriptSuggestion)
+                    },
+                    onRunAiAutoSuggest = onRunAiAutoSuggest
+                )
             }
 
             // 3. 13 DOCUMENTARY CATEGORY TEMPLATES
@@ -884,6 +916,188 @@ private fun StudioHeroBanner() {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.fillMaxWidth(0.78f)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ScriptAutoSuggestCard(
+    suggestion: ScriptProductionSuggestion?,
+    hasInput: Boolean,
+    autoSuggestEnabled: Boolean,
+    aiSuggesting: Boolean,
+    onToggleAutoSuggest: (Boolean) -> Unit,
+    onApplyAll: () -> Unit,
+    onRunAiAutoSuggest: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(18.dp),
+        tonalElevation = 3.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 7.dp)
+            .border(
+                width = 1.25.dp,
+                color = if (suggestion != null) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                else MaterialTheme.colorScheme.outlineVariant,
+                shape = RoundedCornerShape(18.dp)
+            )
+            .testTag("script_auto_suggest_card")
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (suggestion?.fromAi == true) {
+                            "AI Director • Matched to Script"
+                        } else {
+                            "Auto-Suggest From Script"
+                        },
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = if (autoSuggestEnabled) {
+                            "Category, voice, runtime, LUT, score & chapters update automatically as you write."
+                        } else {
+                            "Auto-apply paused — review suggestions below and tap Apply All anytime."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = autoSuggestEnabled,
+                    onCheckedChange = onToggleAutoSuggest,
+                    colors = SwitchDefaults.colors(checkedTrackColor = MaterialTheme.colorScheme.primary),
+                    modifier = Modifier.testTag("auto_suggest_switch")
+                )
+            }
+
+            if (suggestion != null) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = suggestion.reasoning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VerifiedEmerald
+                )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SuggestionSummaryBadge("Category", suggestion.category.shortName)
+                    SuggestionSummaryBadge(
+                        "Voice",
+                        "${suggestion.narrationPreset.displayName.substringBefore(" —")} (${suggestion.detectedLanguage})"
+                    )
+                    SuggestionSummaryBadge(
+                        "Length",
+                        "${suggestion.durationMinutes}m • ${suggestion.recommendedFrameCount} frames"
+                    )
+                    SuggestionSummaryBadge("Format", suggestion.outputFormat.ratioLabel)
+                    SuggestionSummaryBadge("LUT", suggestion.colorGrade.displayName)
+                    SuggestionSummaryBadge("Score", suggestion.soundscape.displayName)
+                    SuggestionSummaryBadge("Transition", suggestion.preferredTransition.displayName)
+                    SuggestionSummaryBadge("Arc", "${suggestion.suggestedChapters.size} chapters")
+                }
+            } else {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Paste your Hindi or English script (or enter a detailed topic) above to automatically detect language, calm male voice, duration, format, LUT, and chapters.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onRunAiAutoSuggest,
+                    enabled = hasInput && !aiSuggesting,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("ai_deep_suggest_button")
+                ) {
+                    if (aiSuggesting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Analyzing Script...", maxLines = 1, softWrap = false)
+                    } else {
+                        Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("AI Deep Suggest", maxLines = 1, softWrap = false)
+                    }
+                }
+                if (suggestion != null) {
+                    OutlinedButton(
+                        onClick = onApplyAll,
+                        enabled = !aiSuggesting,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.testTag("apply_script_suggestion_button")
+                    ) {
+                        Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Apply All", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SuggestionSummaryBadge(label: String, value: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "$label:",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

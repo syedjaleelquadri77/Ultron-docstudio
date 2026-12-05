@@ -7,6 +7,7 @@ import android.net.Uri
 import android.util.Log
 import com.example.firebase.AppCheckDiagnostics
 import com.example.model.CameraMotion
+import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryCategory
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
@@ -16,6 +17,7 @@ import com.example.model.NarrationPreset
 import com.example.model.OutputFormat
 import com.example.model.QualityCheckItem
 import com.example.model.ReferenceAttachment
+import com.example.model.SoundscapePreset
 import com.example.model.TimelineMilestone
 import com.example.model.TransitionMode
 import com.google.firebase.Firebase
@@ -235,6 +237,43 @@ class DocumentaryAiService {
         )
     )
 
+    private val scriptSuggestionSchema = Schema.obj(
+        properties = mapOf(
+            "suggestedTopic" to Schema.string("Concise, compelling documentary topic or working title"),
+            "category" to Schema.enumeration(
+                DocumentaryCategory.entries.map { it.name },
+                "Best documentary category template matching the script"
+            ),
+            "narrationPreset" to Schema.enumeration(
+                NarrationPreset.entries.map { it.name },
+                "Best voiceover preset matching the script language (prefer Hindi male voices for Hindi/Hinglish scripts and calm/decent English male voices for English scripts)"
+            ),
+            "durationMinutes" to Schema.integer("Recommended target documentary duration in minutes (1 to 60) based on script length and depth"),
+            "recommendedFrameCount" to Schema.integer("Recommended number of unique storyboard frames (6 to 36) matching the script beats and runtime"),
+            "outputFormat" to Schema.enumeration(
+                OutputFormat.entries.map { it.name },
+                "Best aspect ratio (YOUTUBE_16_9 for full documentaries, SHORTS_9_16 for short vertical scripts <=90s, SQUARE_1_1 for social posts)"
+            ),
+            "colorGrade" to Schema.enumeration(
+                ColorGradePreset.entries.map { it.name },
+                "Best cinematic color grading LUT matching the script era and emotional tone"
+            ),
+            "soundscape" to Schema.enumeration(
+                SoundscapePreset.entries.map { it.name },
+                "Best background cinematic score preset matching the script subject and mood"
+            ),
+            "preferredTransition" to Schema.enumeration(
+                TransitionMode.entries.map { it.name },
+                "Best smooth editorial transition matching the documentary pacing"
+            ),
+            "suggestedChapters" to Schema.array(
+                Schema.string("Numbered chapter title matching the script's narrative arc"),
+                "4 to 10 chapters tailored directly to the script"
+            ),
+            "reasoning" to Schema.string("Concise 1-sentence summary explaining why these settings best fit the script")
+        )
+    )
+
     // --- LAZY MODEL INITIALIZATION WITH EXPLICIT THINKING CONFIG ---
 
     private fun buildJsonModel(modelName: String, level: ThinkingLevel, schema: Schema, maxTokens: Int): GenerativeModel =
@@ -277,6 +316,13 @@ class DocumentaryAiService {
     }
     private val fallbackQcModel by lazy {
         buildJsonModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, qcSchema, 4096)
+    }
+
+    private val primarySuggestModel by lazy {
+        buildJsonModel("gemini-4-hydrogen", ThinkingLevel.LOW, scriptSuggestionSchema, 4096)
+    }
+    private val fallbackSuggestModel by lazy {
+        buildJsonModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, scriptSuggestionSchema, 4096)
     }
 
     private fun createImageModel(format: OutputFormat): GenerativeModel {
@@ -883,6 +929,75 @@ class DocumentaryAiService {
             docId = scene.docId,
             localImagePath = scene.localImagePath,
             createdAt = scene.createdAt
+        )
+    }
+
+    // --- STAGE 6: AI SCRIPT DIRECTOR AUTO-SUGGESTION ---
+
+    suspend fun suggestProductionSettingsFromScript(
+        topic: String,
+        script: String
+    ): ScriptProductionSuggestion = withContext(Dispatchers.IO) {
+        val instantBaseline = ScriptAutoSuggestEngine.analyzeInstant(topic, script)
+        val combinedWordCount = script.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        val prompt = content {
+            text(
+                """
+                Act as an executive documentary showrunner and audio-visual director.
+                Analyze the user's documentary topic and/or script below and recommend the optimal production settings so EVERY control matches the script accurately.
+
+                - Topic Input: ${topic.ifBlank { "(Not provided — infer a compelling working title from the script)" }}
+                - Script Word Count: $combinedWordCount words
+                - Script / Notes:
+                ${script.take(9000).ifBlank { "(Topic only — recommend best defaults for a rich documentary on this topic)" }}
+
+                GUIDELINES:
+                1. Language & Voice: If the script is in Hindi (Devanagari or Hinglish), select one of HINDI_CALM_MALE (Kabir), HINDI_DECENT_SCHOLAR (Raghav), or HINDI_DEEP_STORYTELLER (Vikram) based on tone. If English, select one of CALM_MALE_ENGLISH (Aarav), DECENT_BRITISH_MALE (Arthur), WARM_BARITONE_ENGLISH (Marcus), POWERFUL_STORYTELLER, or DRAMATIC_CINEMATIC. If Arabic/Urdu, select ARABIC_NARRATION or URDU_NARRATION.
+                2. Duration & Frames: Estimate realistic speaking duration at ~130 words/min (~2.15 words/sec) if a full script is provided, or respect any duration explicitly mentioned by the user (e.g., 10 min, 15 min). Choose `recommendedFrameCount` between 6 and 36 so frames are rich and non-repetitive.
+                3. Format: Use SHORTS_9_16 only for very short (< 2 min) vertical scripts or explicit Shorts/Reels requests; otherwise use YOUTUBE_16_9.
+                4. Color Grade, Soundscape & Transition: Match the historical era, genre, and emotional mood of the script.
+                5. Chapters: Provide 4 to 10 concrete chapter titles tailored directly to the script's progression (extracting existing headings if present).
+                """.trimIndent()
+            )
+        }
+
+        val json = streamJsonObjectWithFallback(primarySuggestModel, fallbackSuggestModel, prompt)
+        val category = DocumentaryCategory.fromRaw(json.optString("category", ""))
+        val narration = NarrationPreset.fromRaw(json.optString("narrationPreset", ""))
+        val format = OutputFormat.fromRaw(json.optString("outputFormat", ""))
+        val colorGrade = ColorGradePreset.fromRaw(json.optString("colorGrade", ""))
+        val soundscape = SoundscapePreset.fromRaw(json.optString("soundscape", ""))
+        val transition = TransitionMode.fromRaw(json.optString("preferredTransition", ""))
+        val durationMin = json.optInt("durationMinutes", instantBaseline?.durationMinutes ?: 10).coerceIn(1, 60)
+        val frameCount = json.optInt(
+            "recommendedFrameCount",
+            computeTargetStoryboardPlan(durationMin, script).frameCount
+        ).coerceIn(6, 36)
+        val chapters = parseStringArray(json.optJSONArray("suggestedChapters"))
+            .take(12)
+            .ifEmpty { instantBaseline?.suggestedChapters ?: com.example.model.DEFAULT_DOCUMENTARY_CHAPTERS }
+        val suggestedTopic = json.optString("suggestedTopic", topic).trim().ifBlank {
+            instantBaseline?.suggestedTopic ?: topic
+        }
+        val reasoning = json.optString("reasoning", "").trim().ifBlank {
+            instantBaseline?.reasoning ?: "Matched category, male voice, runtime, LUT, and score to your script."
+        }
+
+        ScriptProductionSuggestion(
+            suggestedTopic = suggestedTopic,
+            category = category,
+            narrationPreset = narration,
+            durationMinutes = durationMin,
+            recommendedFrameCount = frameCount,
+            outputFormat = format,
+            colorGrade = colorGrade,
+            soundscape = soundscape,
+            preferredTransition = transition,
+            suggestedChapters = chapters,
+            detectedLanguage = narration.languageName,
+            wordCount = combinedWordCount,
+            reasoning = reasoning,
+            fromAi = true
         )
     }
 

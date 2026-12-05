@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
@@ -80,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import com.example.ai.ScriptAutoSuggestEngine
 import com.example.media.DocumentaryAudioEngine
 import com.example.media.DocumentaryExportEngine
 import com.example.media.VideoStitchOptions
@@ -152,6 +154,12 @@ fun FinalVideoAssemblyTab(
     }
     val connectedVisualsCount = remember(connectedScenes) {
         connectedScenes.count { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
+    }
+    val scriptMatch = remember(project.id, project.topic, project.userTranscript, scenes) {
+        val combinedScript = project.userTranscript.ifBlank {
+            scenes.joinToString("\n") { it.narrationText }
+        }
+        ScriptAutoSuggestEngine.analyzeInstant(project.topic, combinedScript)
     }
 
     val stitchOptions = remember(
@@ -451,11 +459,51 @@ fun FinalVideoAssemblyTab(
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "MASTER VIDEO SETTINGS",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "MASTER VIDEO SETTINGS",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (scriptMatch != null) {
+                            TextButton(
+                                onClick = {
+                                    selectedFormat = scriptMatch.outputFormat
+                                    selectedGrade = scriptMatch.colorGrade
+                                    selectedVoice = scriptMatch.narrationPreset
+                                    voiceFilterTab = when {
+                                        scriptMatch.narrationPreset.languageTag.startsWith("hi", ignoreCase = true) -> 1
+                                        scriptMatch.narrationPreset.languageTag.startsWith("en", ignoreCase = true) && scriptMatch.narrationPreset.isMale -> 0
+                                        else -> 2
+                                    }
+                                    if (!exportState.exporting) {
+                                        onApplyTransitionToAll(scriptMatch.preferredTransition)
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        "Matched to script: ${scriptMatch.narrationPreset.displayName.substringBefore(" —")} • ${scriptMatch.colorGrade.displayName} • ${scriptMatch.outputFormat.ratioLabel}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                modifier = Modifier.testTag("final_tab_auto_match_script_button")
+                            ) {
+                                Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Auto-Match to Script", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                    if (scriptMatch != null) {
+                        Text(
+                            text = "Script suggestion: ${scriptMatch.narrationPreset.displayName.substringBefore(" —")} (${scriptMatch.detectedLanguage}) • ${scriptMatch.colorGrade.displayName} • ${scriptMatch.preferredTransition.displayName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
 
                     Text("Output Aspect Ratio", style = MaterialTheme.typography.labelMedium)

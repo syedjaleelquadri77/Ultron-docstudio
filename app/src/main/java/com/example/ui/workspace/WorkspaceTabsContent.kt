@@ -76,6 +76,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.ai.DocumentaryAiService
+import com.example.ai.ScriptAutoSuggestEngine
 import com.example.media.SceneImageEditSpec
 import com.example.model.CameraMotion
 import com.example.model.DocumentaryProject
@@ -141,10 +142,20 @@ fun StoryboardTabContent(
         }
     }
     var scriptInput by remember(project.id) { mutableStateOf(defaultScript) }
-    var targetFrames by remember(project.id, project.durationMinutes) {
-        mutableIntStateOf(DocumentaryAiService.computeTargetStoryboardPlan(project.durationMinutes, defaultScript).frameCount)
+    val scriptMatch = remember(project.topic, scriptInput) {
+        ScriptAutoSuggestEngine.analyzeInstant(project.topic, scriptInput)
     }
-    var selectedTransition by remember(project.id) { mutableStateOf<TransitionMode?>(null) }
+    var targetFrames by remember(project.id, project.durationMinutes) {
+        mutableIntStateOf(
+            ScriptAutoSuggestEngine.analyzeInstant(project.topic, defaultScript)?.recommendedFrameCount
+                ?: DocumentaryAiService.computeTargetStoryboardPlan(project.durationMinutes, defaultScript).frameCount
+        )
+    }
+    var selectedTransition by remember(project.id) {
+        mutableStateOf<TransitionMode?>(
+            ScriptAutoSuggestEngine.analyzeInstant(project.topic, defaultScript)?.preferredTransition
+        )
+    }
     var autoRenderAll by remember { mutableStateOf(true) }
 
     val renderedCount = remember(scenes) {
@@ -312,18 +323,67 @@ fun StoryboardTabContent(
                             )
 
                             Spacer(Modifier.height(10.dp))
+                            if (scriptMatch != null) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Auto-Suggested for Script: ${scriptMatch.recommendedFrameCount} Frames (~${scriptMatch.durationMinutes}m)",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = "${scriptMatch.detectedLanguage} • ${scriptMatch.preferredTransition.displayName}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                targetFrames = scriptMatch.recommendedFrameCount
+                                                selectedTransition = scriptMatch.preferredTransition
+                                            },
+                                            modifier = Modifier.testTag("storyboard_apply_script_match_button")
+                                        ) {
+                                            Text("Auto-Match", maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(10.dp))
+                            }
                             Text(
                                 text = "FULL-LENGTH FRAME COUNT (ZERO REPEATED IMAGES)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
+                            val frameChoices = remember(scriptMatch?.recommendedFrameCount) {
+                                (listOf(6, 8, 12, 16, 20, 24, 28, 36) + listOfNotNull(scriptMatch?.recommendedFrameCount))
+                                    .distinct()
+                                    .sorted()
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                listOf(8, 12, 16, 20, 24, 28, 36).forEach { count ->
+                                frameChoices.forEach { count ->
                                     FilterChip(
                                         selected = targetFrames == count,
                                         onClick = { targetFrames = count },

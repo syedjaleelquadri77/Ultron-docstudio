@@ -146,6 +146,9 @@ private fun AuthenticatedStudioShell(
     val qcRunning by viewModel.qcRunning.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.userBannerMessage.collectAsStateWithLifecycle()
+    val scriptSuggestion by viewModel.scriptSuggestion.collectAsStateWithLifecycle()
+    val autoSuggestEnabled by viewModel.autoSuggestEnabled.collectAsStateWithLifecycle()
+    val aiSuggesting by viewModel.aiSuggesting.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by remember { mutableIntStateOf(0) } // 0 = Studio Create, 1 = Cloud Vault
@@ -265,6 +268,12 @@ private fun AuthenticatedStudioShell(
                     CreateDocumentaryScreen(
                         draft = draft,
                         productionProgress = productionProgress,
+                        scriptSuggestion = scriptSuggestion,
+                        autoSuggestEnabled = autoSuggestEnabled,
+                        aiSuggesting = aiSuggesting,
+                        onToggleAutoSuggest = viewModel::setAutoSuggestEnabled,
+                        onApplyScriptSuggestion = { viewModel.applyScriptSuggestion(it, notifyUser = true) },
+                        onRunAiAutoSuggest = viewModel::runAiScriptAutoSuggest,
                         onTopicChange = viewModel::updateTopic,
                         onTranscriptChange = viewModel::updateTranscript,
                         onSelectCategory = viewModel::selectCategory,
