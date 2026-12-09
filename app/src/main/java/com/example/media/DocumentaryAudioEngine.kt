@@ -54,8 +54,9 @@ object TtsMaleVoiceSelector {
         "en-us-x-iom", "en-us-x-tpd", "en-us-x-iob",
         // Australian English (en-AU) male neural voice IDs
         "en-au-x-aub", "en-au-x-aud",
-        // Arabic / Urdu male voice IDs
-        "ar-xa-x-ard", "ar-xa-x-arc", "ur-pk-x-urm"
+        // Arabic / Urdu male voice IDs (including Jaleel soothing Urdu neural voices)
+        "ar-xa-x-ard", "ar-xa-x-arc",
+        "ur-pk-x-urm", "ur-pk-x-cfn", "ur-pk-x-urd", "ur-pk-x-ure", "ur-in-x-urm"
     )
 
     private val KNOWN_GOOGLE_FEMALE_CODES = setOf(
@@ -63,7 +64,8 @@ object TtsMaleVoiceSelector {
         "en-in-x-ena", "en-in-x-enc",
         "en-gb-x-gba", "en-gb-x-gbc", "en-gb-x-fis",
         "en-us-x-sfg", "en-us-x-iog", "en-us-x-tpc", "en-us-x-tpf",
-        "en-au-x-aua", "en-au-x-auc"
+        "en-au-x-aua", "en-au-x-auc",
+        "ur-pk-x-urf", "ur-pk-x-ura", "ur-in-x-ura"
     )
 
     fun selectBestVoice(engine: TextToSpeech, preset: NarrationPreset): Voice? {
@@ -187,13 +189,25 @@ object TtsMaleVoiceSelector {
     private fun setLocaleWithFallback(engine: TextToSpeech, locale: Locale) {
         val result = engine.setLanguage(locale)
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            if (locale.language.equals("en", ignoreCase = true)) {
-                engine.setLanguage(Locale.US)
-            } else if (locale.language.equals("hi", ignoreCase = true)) {
-                engine.setLanguage(Locale("hi", "IN"))
-            } else {
-                engine.setLanguage(Locale.US)
+            val lang = locale.language.lowercase(Locale.US)
+            val fallbacks = when (lang) {
+                "ur" -> listOf(
+                    Locale.forLanguageTag("ur-PK"),
+                    Locale.forLanguageTag("ur-IN"),
+                    Locale.forLanguageTag("ur"),
+                    Locale.forLanguageTag("hi-IN")
+                )
+                "hi" -> listOf(Locale.forLanguageTag("hi-IN"))
+                "ar" -> listOf(Locale.forLanguageTag("ar-SA"), Locale.forLanguageTag("ar"))
+                else -> listOf(Locale.US)
             }
+            for (candidate in fallbacks) {
+                val status = engine.setLanguage(candidate)
+                if (status != TextToSpeech.LANG_MISSING_DATA && status != TextToSpeech.LANG_NOT_SUPPORTED) {
+                    return
+                }
+            }
+            engine.setLanguage(Locale.US)
         }
     }
 }
@@ -239,10 +253,10 @@ class DocumentaryAudioEngine(context: Context) {
         onComplete: () -> Unit = {}
     ) {
         val sample = preset.auditionSample.ifBlank {
-            if (preset.languageName == "Hindi") {
-                "नमस्ते, मैं आपकी डॉक्यूमेंट्री के लिए एक शांत और स्पष्ट आवाज़ में कथावाचन कर रहा हूँ।"
-            } else {
-                "Hello, this is a calm, natural documentary voice narration preview."
+            when (preset.languageName) {
+                "Urdu" -> "السلام علیکم، میں جلیل ہوں۔ یہ آپ کی ڈاکیومنٹری کے لیے ایک پُرسکون اور صاف اردو آواز کا نمونہ ہے۔"
+                "Hindi" -> "नमस्ते, मैं आपकी डॉक्यूमेंट्री के लिए एक शांत और स्पष्ट आवाज़ में कथावाचन कर रहा हूँ।"
+                else -> "Hello, this is a calm, natural documentary voice narration preview."
             }
         }
         speakSceneNarration(
@@ -305,9 +319,10 @@ class DocumentaryAudioEngine(context: Context) {
                 val queueMode = if (isFirst) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                 val chunkId = if (isLast) finalChunkId else "${utteranceId}_c$idx"
                 engine.speak(sentence, queueMode, params, chunkId)
-                // Add calm natural breathing pause between sentences (260ms)
+                // Add calm natural breathing pause between sentences (extra soothing 320ms pause for Jaleel Urdu)
                 if (!isLast) {
-                    engine.playSilentUtterance(260L, TextToSpeech.QUEUE_ADD, "${utteranceId}_p$idx")
+                    val pauseMs = if (preset == NarrationPreset.URDU_SOOTHING_JALEEL) 320L else 260L
+                    engine.playSilentUtterance(pauseMs, TextToSpeech.QUEUE_ADD, "${utteranceId}_p$idx")
                 }
             }
         } catch (e: Exception) {

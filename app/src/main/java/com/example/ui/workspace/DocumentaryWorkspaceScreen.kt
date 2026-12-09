@@ -43,6 +43,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -63,6 +65,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.GeminiImageModelOption
 import com.example.media.DocumentaryAudioEngine
 import com.example.media.DocumentaryExportEngine
 import com.example.media.SceneImageEditSpec
@@ -71,9 +74,12 @@ import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.HistoricalVisualStyle
 import com.example.model.NarrationPreset
+import com.example.model.OutputFormat
 import com.example.model.SoundscapePreset
 import com.example.model.TransitionMode
+import com.example.service.GeminiImageStudioUiState
 import com.example.viewmodel.ExportUiState
 import com.example.viewmodel.StoryboardCreatorUiState
 import java.io.File
@@ -83,13 +89,18 @@ import java.io.File
 fun DocumentaryWorkspaceScreen(
     project: DocumentaryProject?,
     scenes: List<DocumentaryScene>,
+    userEmail: String,
+    snackbarHostState: SnackbarHostState,
     storyboardCreatorState: StoryboardCreatorUiState,
+    geminiImageState: GeminiImageStudioUiState,
     busySceneIds: Set<String>,
     sceneErrors: Map<String, String>,
     qcRunning: Boolean,
     exportState: ExportUiState,
     onBack: () -> Unit,
+    onSwitchGoogleAccount: () -> Unit,
     onUpdateSettings: (ColorGradePreset?, SoundscapePreset?, NarrationPreset?) -> Unit,
+    onSyncFullScriptVoiceover: () -> Unit,
     onExportDocumentary: () -> Unit,
     onStitchFinalVideo: (List<DocumentaryScene>, VideoStitchOptions) -> Unit,
     onUpdateSceneDuration: (DocumentaryScene, Int) -> Unit,
@@ -98,6 +109,12 @@ fun DocumentaryWorkspaceScreen(
     onGenerateMissingFrames: () -> Unit,
     onCancelStoryboardCreator: () -> Unit,
     onDismissStoryboardError: () -> Unit,
+    onDraftGeminiPrompt: (DocumentaryScene?, String, HistoricalVisualStyle, (String) -> Unit) -> Unit,
+    onGenerateGeminiImage: (String, HistoricalVisualStyle, OutputFormat, GeminiImageModelOption) -> Unit,
+    onApplyGeminiImageToScene: (DocumentaryScene, String) -> Unit,
+    onBatchGenerateMissingWithGemini: (GeminiImageModelOption, OutputFormat) -> Unit,
+    onCancelGeminiTask: () -> Unit,
+    onDismissGeminiError: () -> Unit,
     onUpdateTransitionAndMotion: (DocumentaryScene, TransitionMode, CameraMotion) -> Unit,
     onMoveScene: (Int, Int) -> Unit,
     onDeleteScene: (DocumentaryScene) -> Unit,
@@ -110,9 +127,17 @@ fun DocumentaryWorkspaceScreen(
     BackHandler(onBack = onBack)
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Cinema Preview", "Storyboard (${scenes.size})", "Research & Sources", "Quality Control", "Final Video")
+    val tabs = listOf(
+        "Cinema Preview",
+        "Storyboard (${scenes.size})",
+        "Gemini Images",
+        "Research & Sources",
+        "Quality Control",
+        "Final Video"
+    )
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -190,7 +215,7 @@ fun DocumentaryWorkspaceScreen(
                             exportState = exportState,
                             onUpdateSettings = onUpdateSettings,
                             onExportDocumentary = onExportDocumentary,
-                            onOpenFinalVideoTab = { selectedTab = 4 }
+                            onOpenFinalVideoTab = { selectedTab = 5 }
                         )
                         1 -> StoryboardTabContent(
                             project = project,
@@ -198,6 +223,7 @@ fun DocumentaryWorkspaceScreen(
                             storyboardCreatorState = storyboardCreatorState,
                             busySceneIds = busySceneIds,
                             sceneErrors = sceneErrors,
+                            onSyncFullScriptVoiceover = onSyncFullScriptVoiceover,
                             onBuildStoryboardFromScript = onBuildStoryboardFromScript,
                             onGenerateMissingFrames = onGenerateMissingFrames,
                             onCancelStoryboardCreator = onCancelStoryboardCreator,
@@ -210,13 +236,26 @@ fun DocumentaryWorkspaceScreen(
                             onReviseWithAi = onReviseWithAi,
                             onSaveManualEdit = onSaveManualEdit
                         )
-                        2 -> ResearchSourcesTabContent(project = project)
-                        3 -> QualityControlTabContent(
+                        2 -> GeminiImageStudioTab(
+                            project = project,
+                            scenes = scenes,
+                            userEmail = userEmail,
+                            geminiState = geminiImageState,
+                            onSwitchGoogleAccount = onSwitchGoogleAccount,
+                            onDraftPromptFromScript = onDraftGeminiPrompt,
+                            onGenerateGeminiImage = onGenerateGeminiImage,
+                            onApplyImageToScene = onApplyGeminiImageToScene,
+                            onBatchGenerateMissingWithGemini = onBatchGenerateMissingWithGemini,
+                            onCancelGeminiTask = onCancelGeminiTask,
+                            onDismissGeminiError = onDismissGeminiError
+                        )
+                        3 -> ResearchSourcesTabContent(project = project)
+                        4 -> QualityControlTabContent(
                             project = project,
                             qcRunning = qcRunning,
                             onRerunAudit = onRerunQcAudit
                         )
-                        4 -> FinalVideoAssemblyTab(
+                        5 -> FinalVideoAssemblyTab(
                             project = project,
                             scenes = scenes,
                             exportState = exportState,
@@ -296,7 +335,7 @@ private fun CinemaAndExportTab(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Narration Voice Preset (Free Hindi & English Male)", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        Text("Narration Voice Preset (Free Urdu Jaleel, Hindi & English Male)", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
                         TextButton(
                             onClick = { voiceAudition.auditionVoice(project.narrationEnum()) },
                             modifier = Modifier.testTag("workspace_audition_voice_button")

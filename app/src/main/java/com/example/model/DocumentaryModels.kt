@@ -293,6 +293,30 @@ enum class NarrationPreset(
         auditionSample = "प्राचीन पांडुलिपियों और पुरातत्व प्रमाणों के माध्यम से आज हम अतीत के अनसुने अध्यायों को देखते हैं।"
     ),
 
+    // --- FREE URDU MALE VOICES (SMOOTH, SOOTHING & LITERARY — اردو) ---
+    URDU_SOOTHING_JALEEL(
+        displayName = "Jaleel — Smooth Soothing Male (اردو)",
+        languageTag = "ur-PK",
+        languageName = "Urdu",
+        voiceDirection = "Smooth, warm, deeply soothing Urdu male documentary voice (Jaleel) with gentle calm cadence and crystal-clear classical pronunciation.",
+        ttsPitch = 0.88f,
+        ttsSpeechRate = 0.85f,
+        isMale = true,
+        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-pk-x-cfn", "ur-in-x-urm", "ur-pk-x-urd", "ur-pk", "ur-in", "ur-"),
+        auditionSample = "السلام علیکم، میں جلیل ہوں۔ تاریخ کے ان مستند ابواب کو ایک پُرسکون، شائستہ اور صاف اردو آواز میں سنیے۔"
+    ),
+    URDU_NARRATION(
+        displayName = "Urdu Broadcast Male (اردو)",
+        languageTag = "ur-PK",
+        languageName = "Urdu",
+        voiceDirection = "Refined literary Urdu documentary storytelling with accurate classical pronunciation.",
+        ttsPitch = 0.92f,
+        ttsSpeechRate = 0.88f,
+        isMale = true,
+        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-pk-x-urd", "ur-in", "ur-"),
+        auditionSample = "تاریخ کے مستند اوراق ہمیں گزشتہ صدیوں کی تہذیب اور علمی ورثے سے روشناس کراتے ہیں۔"
+    ),
+
     // --- ADDITIONAL MULTILINGUAL & FEMALE PRESETS (PRESERVED FOR COMPATIBILITY) ---
     FEMALE_DOCUMENTARY(
         displayName = "Female Documentary Narrator (EN)",
@@ -315,18 +339,13 @@ enum class NarrationPreset(
         isMale = true,
         preferredVoiceTokens = listOf("ar-xa-x-ard", "ar-xa-x-arc", "ar-"),
         auditionSample = "في صفحات التاريخ الموثّق، تبقى المعرفة والعمران شاهداً حياً على حضارة الإنسان."
-    ),
-    URDU_NARRATION(
-        displayName = "Urdu Narration (اردو)",
-        languageTag = "ur",
-        languageName = "Urdu",
-        voiceDirection = "Refined literary Urdu documentary storytelling with accurate classical pronunciation.",
-        ttsPitch = 0.92f,
-        ttsSpeechRate = 0.88f,
-        isMale = true,
-        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-in", "ur-"),
-        auditionSample = "تاریخ کے مستند اوراق ہمیں گزشتہ صدیوں کی تہذیب اور علمی ورثے سے روشناس کراتے ہیں۔"
     );
+
+    /**
+     * Realistic documentary speaking speed in words per second calibrated to this voice's speech rate
+     * so automated voiceovers never get cut short during video stitching.
+     */
+    fun spokenWordsPerSecond(): Float = (2.28f * ttsSpeechRate).coerceIn(1.70f, 2.30f)
 
     companion object {
         fun fromRaw(raw: String): NarrationPreset =
@@ -337,6 +356,9 @@ enum class NarrationPreset(
 
         val hindiMalePresets: List<NarrationPreset>
             get() = entries.filter { it.isMale && it.languageName == "Hindi" }
+
+        val urduMalePresets: List<NarrationPreset>
+            get() = entries.filter { it.isMale && it.languageName == "Urdu" }
     }
 }
 

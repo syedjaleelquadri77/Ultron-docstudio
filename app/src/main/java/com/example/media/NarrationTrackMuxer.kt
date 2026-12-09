@@ -11,6 +11,8 @@ import android.util.Log
 import com.example.model.DocumentaryScene
 import com.example.model.NarrationPreset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -19,6 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 import kotlin.coroutines.resume
+import kotlin.math.ceil
 import kotlin.math.min
 
 private const val TAG = "NarrationTrackMuxer"
@@ -43,24 +46,35 @@ data class SceneAudioWindow(
     val durationSeconds: Float
 )
 
+data class SyncedNarrationResult(
+    val encodedAudio: EncodedAudioTrack?,
+    val effectiveSceneDurationsSec: List<Int>,
+    val totalDurationSeconds: Float
+)
+
 /**
  * Memory-efficient streaming narrator & AAC encoder for connected documentary scenes.
- * Synthesizes normalized male Hindi/English narration chunk-by-chunk via Android TTS,
- * aligns every clip to its exact timeline window, and streams PCM directly into MediaCodec
- * so even 10, 15, 30, or 60-minute documentaries encode cleanly with < 2 MB peak audio RAM.
- * Returns null gracefully if a device lacks offline TTS voice data so MP4 export never breaks.
+ * Synthesizes normalized male Urdu/Hindi/English narration chunk-by-chunk via Android TTS,
+ * NEVER truncates lengthy chapter voiceovers, automatically expands each scene's duration
+ * to fit the full spoken voiceover plus chapter breathing pauses, and streams PCM directly
+ * into MediaCodec so even 10, 15, 30, or 60-minute documentaries encode cleanly with < 2 MB peak RAM.
  */
 object NarrationTrackMuxer {
 
-    suspend fun buildAlignedNarrationAacTrack(
+    suspend fun buildSyncedFullLengthNarrationTrack(
         context: Context,
-        windows: List<SceneAudioWindow>,
-        totalDurationSeconds: Float,
+        scenes: List<DocumentaryScene>,
+        introSeconds: Int,
+        outroSeconds: Int,
         preset: NarrationPreset,
         pronunciationGuide: List<String>,
         onProgress: (String) -> Unit
-    ): EncodedAudioTrack? = withContext(Dispatchers.IO) {
-        if (windows.isEmpty() || totalDurationSeconds <= 0.5f) return@withContext null
+    ): SyncedNarrationResult = withContext(Dispatchers.IO) {
+        val fallbackDurations = scenes.map { it.durationSeconds.coerceIn(4, 300) }
+        val fallbackTotal = (introSeconds + fallbackDurations.sum() + outroSeconds).toFloat()
+        if (scenes.isEmpty()) {
+            return@withContext SyncedNarrationResult(null, emptyList(), fallbackTotal)
+        }
 
         val tempDir = File(context.cacheDir, "tts_stitch_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
         var engine: TextToSpeech? = null
@@ -77,67 +91,61 @@ object NarrationTrackMuxer {
             val tts = engine
             if (!ready || tts == null) {
                 Log.w(TAG, "TTS unavailable for MP4 audio synthesis; continuing with video-only MP4")
-                return@withContext null
+                return@withContext SyncedNarrationResult(null, fallbackDurations, fallbackTotal)
             }
 
             TtsMaleVoiceSelector.applyVoiceAndTuning(tts, preset)
 
             val encoder = StreamingAacEncoder(TARGET_SAMPLE_RATE, AAC_BITRATE)
             streamingEncoder = encoder
-            val totalSamples = (totalDurationSeconds * TARGET_SAMPLE_RATE).toLong().coerceAtLeast(TARGET_SAMPLE_RATE.toLong())
-            var currentSampleCursor = 0L
-            var synthesizedScenes = 0
-            val pauseGapSamples = (TARGET_SAMPLE_RATE * 0.24f).toInt()
 
-            windows.forEachIndexed { idx, win ->
-                val targetStartSample = (win.startSecond * TARGET_SAMPLE_RATE).toLong().coerceIn(0L, totalSamples)
-                if (targetStartSample > currentSampleCursor) {
-                    val gap = targetStartSample - currentSampleCursor
-                    encoder.writeSilence(gap)
-                    currentSampleCursor += gap
+            if (introSeconds > 0) {
+                encoder.writeSilence(introSeconds.toLong() * TARGET_SAMPLE_RATE)
+            }
+
+            val effectiveDurations = mutableListOf<Int>()
+            var synthesizedScenes = 0
+            val pauseGapSamples = (TARGET_SAMPLE_RATE * if (preset == NarrationPreset.URDU_SOOTHING_JALEEL) 0.34f else 0.24f).toLong()
+            val chapterTransitionSamples = (TARGET_SAMPLE_RATE * 0.85f).toLong()
+
+            scenes.forEachIndexed { idx, scene ->
+                currentCoroutineContext().ensureActive()
+                val plannedSec = scene.durationSeconds.coerceIn(4, 300)
+                val prevChapter = scenes.getOrNull(idx - 1)?.chapterTitle?.trim().orEmpty()
+                val curChapter = scene.chapterTitle.trim()
+                val isNewChapter = idx > 0 && curChapter.isNotBlank() && !curChapter.equals(prevChapter, ignoreCase = true)
+
+                var sceneSamplesWritten = 0L
+                if (isNewChapter) {
+                    encoder.writeSilence(chapterTransitionSamples)
+                    sceneSamplesWritten += chapterTransitionSamples
                 }
 
                 val sentences = NarrationPronunciationNormalizer.splitIntoSmoothSentences(
-                    rawText = win.scene.narrationText,
+                    rawText = scene.narrationText,
                     preset = preset,
                     pronunciationGuide = pronunciationGuide
                 )
-                if (sentences.isEmpty()) return@forEachIndexed
 
                 val ttsChunks = groupSentencesIntoTtsChunks(sentences, MAX_TTS_CHUNK_CHARS)
-                onProgress("Synthesizing voiceover ${idx + 1}/${windows.size} (${preset.languageName})...")
+                onProgress("Synthesizing full voiceover ${idx + 1}/${scenes.size} (${scene.chapterTitle.take(28)})...")
 
-                val maxWindowSamples = ((win.durationSeconds + 0.30f) * TARGET_SAMPLE_RATE).toLong()
-                var sceneSamplesWritten = 0L
                 var sceneGotAudio = false
-
                 ttsChunks.forEachIndexed { chunkIdx, chunkText ->
-                    val remainingInWindow = min(maxWindowSamples - sceneSamplesWritten, totalSamples - currentSampleCursor)
-                    if (remainingInWindow <= 0L) return@forEachIndexed
-
+                    currentCoroutineContext().ensureActive()
                     val wavFile = File(tempDir, "scene_${idx}_chunk_$chunkIdx.wav")
                     val ok = synthesizeToWav(tts, chunkText, wavFile)
                     if (ok && wavFile.exists() && wavFile.length() > 44L) {
                         val monoPcm = decodeWavToMonoPcm(wavFile, TARGET_SAMPLE_RATE)
                         if (monoPcm != null && monoPcm.isNotEmpty()) {
-                            val usableLen = min(monoPcm.size.toLong(), remainingInWindow).toInt()
-                            applyEdgeFadesInPlace(monoPcm, usableLen, TARGET_SAMPLE_RATE)
-                            encoder.writePcm(monoPcm, usableLen)
-                            sceneSamplesWritten += usableLen
-                            currentSampleCursor += usableLen
+                            applyEdgeFadesInPlace(monoPcm, monoPcm.size, TARGET_SAMPLE_RATE)
+                            encoder.writePcm(monoPcm, monoPcm.size)
+                            sceneSamplesWritten += monoPcm.size.toLong()
                             sceneGotAudio = true
 
-                            // Insert calm natural pause between multi-chunk sentences
                             if (chunkIdx < ttsChunks.lastIndex) {
-                                val pauseRoom = min(
-                                    pauseGapSamples.toLong(),
-                                    min(maxWindowSamples - sceneSamplesWritten, totalSamples - currentSampleCursor)
-                                )
-                                if (pauseRoom > 0L) {
-                                    encoder.writeSilence(pauseRoom)
-                                    sceneSamplesWritten += pauseRoom
-                                    currentSampleCursor += pauseRoom
-                                }
+                                encoder.writeSilence(pauseGapSamples)
+                                sceneSamplesWritten += pauseGapSamples
                             }
                         }
                     }
@@ -145,21 +153,43 @@ object NarrationTrackMuxer {
                 }
 
                 if (sceneGotAudio) synthesizedScenes++
+
+                // Never clip spoken audio! Expand scene duration to hold 100% of spoken audio + calm tail pad
+                val spokenSec = sceneSamplesWritten.toFloat() / TARGET_SAMPLE_RATE.toFloat()
+                val finalSceneSec = maxOf(
+                    plannedSec,
+                    ceil(spokenSec + 0.55f).toInt()
+                ).coerceIn(4, 300)
+
+                val targetSceneSamples = finalSceneSec.toLong() * TARGET_SAMPLE_RATE
+                if (targetSceneSamples > sceneSamplesWritten) {
+                    encoder.writeSilence(targetSceneSamples - sceneSamplesWritten)
+                }
+                effectiveDurations.add(finalSceneSec)
             }
 
             if (synthesizedScenes == 0) {
                 Log.w(TAG, "No TTS WAV clips synthesized; continuing with video-only MP4")
-                return@withContext null
+                return@withContext SyncedNarrationResult(null, fallbackDurations, fallbackTotal)
             }
 
-            if (totalSamples > currentSampleCursor) {
-                encoder.writeSilence(totalSamples - currentSampleCursor)
+            if (outroSeconds > 0) {
+                encoder.writeSilence(outroSeconds.toLong() * TARGET_SAMPLE_RATE)
             }
-            onProgress("Finalizing synced AAC voiceover track...")
-            encoder.finish()
+
+            onProgress("Finalizing synced full-length AAC voiceover track...")
+            val encoded = encoder.finish()
+            val finalTotalSec = (introSeconds + effectiveDurations.sum() + outroSeconds).toFloat()
+            SyncedNarrationResult(
+                encodedAudio = encoded,
+                effectiveSceneDurationsSec = effectiveDurations,
+                totalDurationSeconds = finalTotalSec
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "Failed building AAC narration track; falling back to video-only MP4", e)
-            null
+            SyncedNarrationResult(null, fallbackDurations, fallbackTotal)
         } finally {
             runCatching { streamingEncoder?.release() }
             runCatching { engine?.shutdown() }

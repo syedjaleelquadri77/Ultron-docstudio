@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
 import android.util.Log
 import com.example.firebase.AppCheckDiagnostics
 import com.example.model.CameraMotion
@@ -52,6 +53,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import java.util.UUID
 
@@ -325,14 +328,42 @@ class DocumentaryAiService {
         buildJsonModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, scriptSuggestionSchema, 4096)
     }
 
-    private fun createImageModel(format: OutputFormat): GenerativeModel {
+    private val primaryPromptDraftModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            systemInstruction = systemIntegrityInstruction,
+            generationConfig = generationConfig {
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            }
+        )
+    }
+    private val fallbackPromptDraftModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            systemInstruction = systemIntegrityInstruction,
+            generationConfig = generationConfig {
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            }
+        )
+    }
+
+    private fun createImageModel(
+        format: OutputFormat,
+        modelOption: GeminiImageModelOption = GeminiImageModelOption.NANO_BANANA_2_1
+    ): GenerativeModel {
         val ratio = when (format) {
             OutputFormat.YOUTUBE_16_9 -> AspectRatio.LANDSCAPE_16x9
             OutputFormat.SHORTS_9_16 -> AspectRatio.PORTRAIT_9x16
             OutputFormat.SQUARE_1_1 -> AspectRatio.SQUARE_1x1
         }
         return Firebase.ai.generativeModel(
-            modelName = "gemini-nano-banana-2.1",
+            modelName = modelOption.modelId,
             generationConfig = generationConfig {
                 responseModalities = listOf(ResponseModality.IMAGE)
                 imageConfig = ImageConfig.builder()
@@ -624,6 +655,8 @@ class DocumentaryAiService {
                 research.timelineEvents.forEach { appendLine("${it.dateLabel} (${it.location}): ${it.title} — ${it.summary}") }
             }
         }
+        val userProvidedScript = userTranscript.trim()
+        val hasUserScript = ScriptVoiceoverAutomationEngine.countWords(userProvidedScript) >= 35
         return generateFullScriptStoryboard(
             title = research.title,
             topic = topic,
@@ -638,6 +671,7 @@ class DocumentaryAiService {
             targetFrameCount = plan.frameCount,
             targetDurationMinutes = durationMinutes.coerceIn(1, 120),
             preferredTransition = null,
+            preserveUserScriptVerbatim = hasUserScript,
             onBatchProgress = onBatchProgress
         )
     }
@@ -662,6 +696,7 @@ class DocumentaryAiService {
         targetFrameCount: Int,
         targetDurationMinutes: Int = 10,
         preferredTransition: TransitionMode?,
+        preserveUserScriptVerbatim: Boolean = true,
         onBatchProgress: (completedBatches: Int, totalBatches: Int, status: String) -> Unit = { _, _, _ -> }
     ): List<DocumentaryScene> = withContext(Dispatchers.IO) {
         val totalFrames = targetFrameCount.coerceIn(4, 36)
@@ -747,13 +782,23 @@ class DocumentaryAiService {
             }
         }
 
-        onBatchProgress(totalBatches, totalBatches, "Verifying frame uniqueness, runtime pacing & smooth transitions...")
-        enforceUniqueStoryboardFrames(
+        onBatchProgress(totalBatches, totalBatches, "Automating full-length chapter voiceovers & verifying frame uniqueness...")
+        val uniqueScenes = enforceUniqueStoryboardFrames(
             scenes = accumulatedScenes,
             historicalPeriod = historicalPeriod,
             preferredTransition = preferredTransition,
             targetTotalDurationSeconds = targetTotalSeconds
         )
+        if (preserveUserScriptVerbatim && ScriptVoiceoverAutomationEngine.countWords(fullScript) >= 35) {
+            ScriptVoiceoverAutomationEngine.alignScenesToFullScript(
+                scenes = uniqueScenes,
+                fullScript = fullScript,
+                fallbackChapters = chapters,
+                preset = narrationPreset
+            )
+        } else {
+            uniqueScenes
+        }
     }
 
     // --- STAGE 3: UNIQUE HISTORICAL VISUAL GENERATION (NANO BANANA 2.1) ---
@@ -838,6 +883,183 @@ class DocumentaryAiService {
             }
         }
         throw lastException ?: IllegalStateException("Unable to generate frame ${sceneIndex + 1}.")
+    }
+
+    // --- STAGE 3B: MANUAL GEMINI IMAGE CREATOR (FIREBASE AI LOGIC OR PERSONAL GEMINI KEY) ---
+
+    suspend fun draftVisualPromptFromScriptBeat(
+        scriptBeat: String,
+        chapterTitle: String,
+        topic: String,
+        historicalPeriod: String,
+        style: HistoricalVisualStyle
+    ): String = withContext(Dispatchers.IO) {
+        val promptContent = content {
+            text(
+                """
+                Write ONE concise, vivid English cinematic image-generation prompt (60–110 words) directly illustrating this documentary script segment.
+                - Documentary Topic: $topic
+                - Historical Era: ${historicalPeriod.ifBlank { "Period-accurate historical setting" }}
+                - Chapter: $chapterTitle
+                - Target Visual Style: ${style.displayName} (${style.promptDirective})
+                - Script Segment:
+                ${scriptBeat.take(2000)}
+
+                RULES:
+                1. Specify exact camera framing, lighting atmosphere, period-accurate clothing/architecture/props, and focal subject tied to the script.
+                2. Strictly NO text overlays, NO watermarks, NO modern objects, NO split panels.
+                3. Output ONLY the final image prompt text with no preamble or bullet points.
+                """.trimIndent()
+            )
+        }
+        try {
+            withTimeout(45_000L) {
+                val res = primaryPromptDraftModel.generateContent(promptContent)
+                res.text?.trim().takeIf { !it.isNullOrBlank() }
+                    ?: fallbackPromptDraftModel.generateContent(promptContent).text?.trim().orEmpty()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Primary prompt draft failed; using fallback model", e)
+            withTimeout(45_000L) {
+                fallbackPromptDraftModel.generateContent(promptContent).text?.trim().orEmpty()
+            }
+        }.ifBlank {
+            throw IllegalStateException("Gemini returned an empty visual prompt.")
+        }
+    }
+
+    /**
+     * Generates a single image manually according to the script using Google Gemini.
+     * - When `personalApiKey` is blank, uses the user's connected Google Account via Firebase AI Logic.
+     * - When `personalApiKey` is provided by the user in-app, calls their connected Google AI Studio Gemini account endpoint directly.
+     */
+    suspend fun generateManualGeminiImage(
+        context: Context,
+        docId: String,
+        prompt: String,
+        style: HistoricalVisualStyle,
+        outputFormat: OutputFormat,
+        modelOption: GeminiImageModelOption = GeminiImageModelOption.NANO_BANANA_2_1,
+        personalApiKey: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        val cleanedPrompt = prompt.trim()
+        require(cleanedPrompt.isNotBlank()) { "Enter an image prompt or draft one from your script first." }
+
+        val enrichedPrompt = buildString {
+            append(cleanedPrompt)
+            append(". Art direction: ${style.promptDirective}.")
+            append(" Strictly period-accurate details, cinema lighting, zero text overlays, zero watermarks.")
+        }
+
+        val bitmap = if (!personalApiKey.isNullOrBlank()) {
+            generateBitmapViaPersonalGeminiKey(
+                apiKey = personalApiKey.trim(),
+                modelId = modelOption.modelId,
+                prompt = enrichedPrompt,
+                outputFormat = outputFormat
+            )
+        } else {
+            val imageModel = createImageModel(outputFormat, modelOption)
+            generateBitmapWithSingleTransientRetry(imageModel, enrichedPrompt, sceneIndex = 0)
+        }
+
+        val dir = File(context.applicationContext.filesDir, "documentaries/${docId.ifBlank { "manual_gemini" }}")
+        if (!dir.exists()) dir.mkdirs()
+        val uniqueSuffix = UUID.randomUUID().toString().take(8)
+        val file = File(dir, "gemini_manual_${System.currentTimeMillis() / 1000}_$uniqueSuffix.png")
+        FileOutputStream(file).use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 94, out)
+        }
+        bitmap.recycle()
+        file.absolutePath
+    }
+
+    private suspend fun generateBitmapViaPersonalGeminiKey(
+        apiKey: String,
+        modelId: String,
+        prompt: String,
+        outputFormat: OutputFormat
+    ): Bitmap = withTimeout(IMAGE_TIMEOUT_MS) {
+        val ratioString = when (outputFormat) {
+            OutputFormat.YOUTUBE_16_9 -> "16:9"
+            OutputFormat.SHORTS_9_16 -> "9:16"
+            OutputFormat.SQUARE_1_1 -> "1:1"
+        }
+        val endpoint = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+        val conn = (endpoint.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 25_000
+            readTimeout = 65_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+
+        try {
+            val bodyJson = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", prompt))
+                        )
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("responseModalities", JSONArray().put("IMAGE"))
+                        put(
+                            "imageConfig",
+                            JSONObject().put("aspectRatio", ratioString)
+                        )
+                    }
+                )
+            }
+
+            conn.outputStream.use { out ->
+                out.write(bodyJson.toString().toByteArray(Charsets.UTF_8))
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val rawResponse = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+
+            if (code !in 200..299) {
+                val parsedErr = runCatching {
+                    JSONObject(rawResponse).optJSONObject("error")?.optString("message").orEmpty()
+                }.getOrDefault("")
+                val msg = parsedErr.ifBlank { "Google Gemini API returned HTTP $code." }
+                throw IOException("Connected Gemini Key error ($code): $msg")
+            }
+
+            val root = JSONObject(rawResponse)
+            val candidates = root.optJSONArray("candidates") ?: JSONArray()
+            for (c in 0 until candidates.length()) {
+                val parts = candidates.optJSONObject(c)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?: continue
+                for (p in 0 until parts.length()) {
+                    val partObj = parts.optJSONObject(p) ?: continue
+                    val inlineData = partObj.optJSONObject("inlineData")
+                        ?: partObj.optJSONObject("inline_data")
+                        ?: continue
+                    val b64 = inlineData.optString("data", "")
+                    if (b64.isNotBlank()) {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bmp != null) return@withTimeout bmp
+                    }
+                }
+            }
+            throw IllegalStateException("Connected Gemini account returned no image data for this prompt.")
+        } finally {
+            conn.disconnect()
+        }
     }
 
     // --- STAGE 4: DOCUMENTARY QUALITY CONTROL AUDIT ---
@@ -952,8 +1174,8 @@ class DocumentaryAiService {
                 ${script.take(9000).ifBlank { "(Topic only — recommend best defaults for a rich documentary on this topic)" }}
 
                 GUIDELINES:
-                1. Language & Voice: If the script is in Hindi (Devanagari or Hinglish), select one of HINDI_CALM_MALE (Kabir), HINDI_DECENT_SCHOLAR (Raghav), or HINDI_DEEP_STORYTELLER (Vikram) based on tone. If English, select one of CALM_MALE_ENGLISH (Aarav), DECENT_BRITISH_MALE (Arthur), WARM_BARITONE_ENGLISH (Marcus), POWERFUL_STORYTELLER, or DRAMATIC_CINEMATIC. If Arabic/Urdu, select ARABIC_NARRATION or URDU_NARRATION.
-                2. Duration & Frames: Estimate realistic speaking duration at ~130 words/min (~2.15 words/sec) if a full script is provided, or respect any duration explicitly mentioned by the user (e.g., 10 min, 15 min). Choose `recommendedFrameCount` between 6 and 36 so frames are rich and non-repetitive.
+                1. Language & Voice: If the script is in Urdu (Arabic/Nastaliq script or Roman Urdu), select URDU_SOOTHING_JALEEL (Jaleel — Smooth Soothing Male Urdu). If the script is in Hindi (Devanagari or Hinglish), select one of HINDI_CALM_MALE (Kabir), HINDI_DECENT_SCHOLAR (Raghav), or HINDI_DEEP_STORYTELLER (Vikram) based on tone. If English, select one of CALM_MALE_ENGLISH (Aarav), DECENT_BRITISH_MALE (Arthur), WARM_BARITONE_ENGLISH (Marcus), POWERFUL_STORYTELLER, or DRAMATIC_CINEMATIC. If Arabic, select ARABIC_NARRATION.
+                2. Duration & Frames: Estimate realistic speaking duration at ~130 words/min (~2.15 words/sec; ~1.85 words/sec for soothing Urdu) if a full script is provided, or respect any duration explicitly mentioned by the user (e.g., 10 min, 15 min). Choose `recommendedFrameCount` between 6 and 36 so frames are rich and non-repetitive.
                 3. Format: Use SHORTS_9_16 only for very short (< 2 min) vertical scripts or explicit Shorts/Reels requests; otherwise use YOUTUBE_16_9.
                 4. Color Grade, Soundscape & Transition: Match the historical era, genre, and emotional mood of the script.
                 5. Chapters: Provide 4 to 10 concrete chapter titles tailored directly to the script's progression (extracting existing headings if present).

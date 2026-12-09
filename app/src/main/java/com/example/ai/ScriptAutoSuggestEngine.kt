@@ -41,12 +41,19 @@ object ScriptAutoSuggestEngine {
     private val ARABIC_SCRIPT_REGEX = Regex("[\\u0600-\\u06FF]")
     private val URDU_SPECIFIC_REGEX = Regex("[\\u0679\\u0688\\u0691\\u06BA\\u06BE\\u06C1\\u06D2\\u067E\\u0686\\u06AF]")
     private val CHAPTER_BRACKET_REGEX = Regex("^\\s*\\[([^\\]]{3,80})]\\s*.*$")
-    private val CHAPTER_HEADING_REGEX = Regex("^\\s*(?:chapter|part|act|scene|अध्याय|भाग)\\s*\\d*\\s*[:\\-–.]\\s*(.{3,80})$", RegexOption.IGNORE_CASE)
+    private val CHAPTER_HEADING_REGEX = Regex("^\\s*(?:chapter|part|act|scene|अध्याय|भाग|باب|حصہ)\\s*\\d*\\s*[:\\-–.]\\s*(.{3,80})$", RegexOption.IGNORE_CASE)
 
     private val HINGLISH_MARKERS = setOf(
         "itihaas", "itihas", "kahani", "duniya", "samrajya", "raja", "sultan", "yudh", "yuddh",
         "bharat", "hindustan", "doston", "aaj", "hum", "jaante", "jante", "kaise", "kyun", "kyon",
         "sadi", "shatabdi", "khalifa", "mughal", "prashasan", "sabhyata", "rahasya", "vigyan", "safar"
+    )
+
+    private val ROMAN_URDU_MARKERS = setOf(
+        "urdu", "tarikh", "tareekh", "dastan", "dastaan", "khilafat", "tehzeeb", "ilm", "mazhab",
+        "dunya", "waqia", "waqiat", "badshah", "saltanat", "qissa", "safar", "mutala", "bayan",
+        "azeem", "ulama", "ulema", "zindagi", "shama", "muqaddas", "hikmat", "meeras", "meeraas",
+        "dour", "daur", "qaum", "shahadat", "dastoor", "farman", "shahi", "khandan", "daryaft", "hukumat"
     )
 
     fun analyzeInstant(topic: String, script: String): ScriptProductionSuggestion? {
@@ -64,11 +71,15 @@ object ScriptAutoSuggestEngine {
         val hinglishHits = HINGLISH_MARKERS.count { marker ->
             Regex("\\b$marker\\b").containsMatchIn(lower)
         }
+        val romanUrduHits = ROMAN_URDU_MARKERS.count { marker ->
+            Regex("\\b$marker\\b").containsMatchIn(lower)
+        }
 
         val detectedLanguage = when {
             devanagariChars >= 8 -> "Hindi"
             arabicChars >= 8 && urduSpecific >= 2 -> "Urdu"
             arabicChars >= 8 -> "Arabic"
+            (romanUrduHits >= 2 && romanUrduHits > hinglishHits) || (romanUrduHits >= 3 && romanUrduHits >= hinglishHits) -> "Urdu"
             hinglishHits >= 3 -> "Hindi"
             else -> "English"
         }
@@ -94,7 +105,7 @@ object ScriptAutoSuggestEngine {
                 isScholarly -> NarrationPreset.HINDI_DECENT_SCHOLAR
                 else -> NarrationPreset.HINDI_CALM_MALE
             }
-            "Urdu" -> NarrationPreset.URDU_NARRATION
+            "Urdu" -> NarrationPreset.URDU_SOOTHING_JALEEL
             "Arabic" -> NarrationPreset.ARABIC_NARRATION
             else -> when {
                 isDramatic && category in listOf(DocumentaryCategory.WAR_HISTORY, DocumentaryCategory.MYSTERY) ->
@@ -231,7 +242,8 @@ object ScriptAutoSuggestEngine {
                 "islam", "islamic", "caliph", "caliphate", "abbasid", "umayyad", "ottoman", "andalus", "cordoba",
                 "baghdad", "bayt al-hikma", "house of wisdom", "mecca", "medina", "quran", "mosque", "sultan",
                 "mughal", "saladin", "khwarizmi", "ibn sina", "ibn khaldun", "khilafat",
-                "इस्लाम", "इस्लामिक", "खिलाफत", "मक्का", "मदीना", "बगदाद", "उस्मानिया", "मुगल", "सुल्तान", "मस्जिद", "अरब"
+                "इस्लाम", "इस्लामिक", "खिलाफत", "मक्का", "मदीना", "बगदाद", "उस्मानिया", "मुगल", "सुल्तान", "मस्जिद", "अरब",
+                "اسلام", "اسلامی", "خلافت", "بغداد", "بیت الحکمت", "تاریخ", "عثمانیہ", "سلطان", "مسجد"
             )
         )
         score(

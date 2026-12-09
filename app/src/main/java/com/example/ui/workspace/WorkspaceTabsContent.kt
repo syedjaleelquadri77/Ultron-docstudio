@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.ai.DocumentaryAiService
 import com.example.ai.ScriptAutoSuggestEngine
+import com.example.ai.ScriptVoiceoverAutomationEngine
 import com.example.media.SceneImageEditSpec
 import com.example.model.CameraMotion
 import com.example.model.DocumentaryProject
@@ -104,6 +105,7 @@ fun StoryboardTabContent(
     storyboardCreatorState: StoryboardCreatorUiState,
     busySceneIds: Set<String>,
     sceneErrors: Map<String, String>,
+    onSyncFullScriptVoiceover: () -> Unit,
     onBuildStoryboardFromScript: (String, Int, TransitionMode?, Boolean) -> Unit,
     onGenerateMissingFrames: () -> Unit,
     onCancelStoryboardCreator: () -> Unit,
@@ -162,7 +164,10 @@ fun StoryboardTabContent(
         scenes.count { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
     }
     val missingCount = (scenes.size - renderedCount).coerceAtLeast(0)
-    val totalVideoSeconds = remember(scenes) { scenes.sumOf { it.durationSeconds.coerceIn(4, 240) } }
+    val voiceoverSummary = remember(scenes, project.narrationPreset) {
+        ScriptVoiceoverAutomationEngine.computeVoiceoverSummary(scenes, project.narrationEnum())
+    }
+    val totalVideoSeconds = remember(scenes) { scenes.sumOf { it.durationSeconds.coerceIn(4, 300) } }
     val formattedVideoDuration = remember(totalVideoSeconds) {
         if (totalVideoSeconds >= 60) {
             val mins = totalVideoSeconds / 60
@@ -282,6 +287,49 @@ fun StoryboardTabContent(
                                 )
                                 TextButton(onClick = onDismissStoryboardError) {
                                     Text("Dismiss")
+                                }
+                            }
+                        }
+                    }
+
+                    // Automated Full-Length Chapter Voiceover Status + 1-Tap Re-Sync
+                    if (scenes.isNotEmpty() && !storyboardCreatorState.running) {
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.RecordVoiceOver,
+                                    contentDescription = null,
+                                    tint = VerifiedEmerald,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "AUTO FULL-LENGTH VOICEOVER (${voiceoverSummary.formattedRuntime})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VerifiedEmerald
+                                    )
+                                    Text(
+                                        text = "${voiceoverSummary.totalWords} words • ${voiceoverSummary.chapterCount} chapters • ${project.narrationEnum().displayName.substringBefore(" —")}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onSyncFullScriptVoiceover,
+                                    modifier = Modifier.testTag("auto_sync_full_script_voiceover_button")
+                                ) {
+                                    Text("Auto-Sync", maxLines = 1, softWrap = false)
                                 }
                             }
                         }

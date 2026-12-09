@@ -2,6 +2,7 @@ package com.example
 
 import com.example.ai.DocumentaryAiService
 import com.example.ai.ScriptAutoSuggestEngine
+import com.example.ai.ScriptVoiceoverAutomationEngine
 import com.example.media.DocumentaryExportEngine
 import com.example.media.NarrationPronunciationNormalizer
 import com.example.media.NarrationTrackMuxer
@@ -364,5 +365,110 @@ class ExampleUnitTest {
         assertEquals(NarrationPreset.DRAMATIC_CINEMATIC, warSuggestion.narrationPreset)
         assertEquals(TransitionMode.MAP_WIPE, warSuggestion.preferredTransition)
         assertEquals(OutputFormat.SHORTS_9_16, warSuggestion.outputFormat)
+    }
+
+    @Test
+    fun urduJaleelVoice_ranksMaleVoicesNormalizesUrduAndAutoSelectsForUrduScripts() {
+        val jaleel = NarrationPreset.URDU_SOOTHING_JALEEL
+        assertTrue(jaleel.isMale)
+        assertEquals("Urdu", jaleel.languageName)
+        assertEquals("ur-PK", jaleel.languageTag)
+        assertTrue(jaleel in NarrationPreset.urduMalePresets)
+
+        val urduMaleScore = TtsMaleVoiceSelector.scoreVoiceNameForPreset(
+            voiceNameRaw = "ur-pk-x-urm-local",
+            voiceCountryRaw = "PK",
+            quality = 400,
+            requiresNetwork = false,
+            preset = jaleel
+        )
+        val urduFemaleScore = TtsMaleVoiceSelector.scoreVoiceNameForPreset(
+            voiceNameRaw = "ur-pk-x-urf-local",
+            voiceCountryRaw = "PK",
+            quality = 400,
+            requiresNetwork = false,
+            preset = jaleel
+        )
+        assertTrue("Expected Jaleel Urdu male voice to outrank female voice", urduMaleScore > urduFemaleScore + 150)
+
+        val rawUrdu = "830 عیسوی میں بغداد علم کا مرکز تھا۔ ڈاکٹرز نے 120 کلومیٹر کا سفر 100% عزم کے ساتھ طے کیا؟"
+        val normalizedUrdu = NarrationPronunciationNormalizer.normalizeForSpeech(rawUrdu, jaleel)
+        assertTrue(normalizedUrdu.contains("فیصد"))
+        val urduSentences = NarrationPronunciationNormalizer.splitIntoSmoothSentences(rawUrdu, jaleel)
+        assertEquals(2, urduSentences.size)
+
+        val urduScript = """
+            باب 1: بغداد کا سنہری دور
+            آٹھویں صدی میں بغداد اسلامی تاریخ اور سائنس کا عظیم مرکز تھا۔ یہاں علماء نے قدیم کتابوں کا ترجمہ کیا۔
+            باب 2: بیت الحکمت کی میراث
+            اس عظیم کتب خانے نے پوری دنیا کے علم اور تحقیق کو نئی راہ دکھائی۔
+        """.trimIndent()
+        val urduSuggestion = ScriptAutoSuggestEngine.analyzeInstant("بغداد کی تاریخ", urduScript)
+        assertNotNull(urduSuggestion)
+        assertEquals("Urdu", urduSuggestion!!.detectedLanguage)
+        assertEquals(NarrationPreset.URDU_SOOTHING_JALEEL, urduSuggestion.narrationPreset)
+
+        val romanUrduScript = "Yeh tareekh aur dastaan un azeem ulama ki kahani hai jinhon ne baghdad mein ilm ki shama jalayi aur zindagi badal di."
+        val romanUrduSuggestion = ScriptAutoSuggestEngine.analyzeInstant("Tareekh e Baghdad", romanUrduScript)
+        assertNotNull(romanUrduSuggestion)
+        assertEquals("Urdu", romanUrduSuggestion!!.detectedLanguage)
+        assertEquals(NarrationPreset.URDU_SOOTHING_JALEEL, romanUrduSuggestion.narrationPreset)
+    }
+
+    @Test
+    fun scriptVoiceoverAutomationEngine_preservesEveryChapterAndWordVerbatimWithoutShortening() {
+        val fullMultiChapterScript = """
+            [Chapter 1: Dawn of Andalusia]
+            In the eighth century, Cordoba rose along the Guadalquivir river as a radiant center of architecture and diplomacy. Stone bridges carried caravans of scholars, artisans, and astronomers into bustling courtyards lit by oil lamps.
+            [Chapter 2: Libraries and Translation]
+            Inside the royal libraries of Cordoba, copyists preserved hundreds of thousands of manuscripts spanning medicine, mathematics, poetry, and astronomy. Every page was checked with painstaking discipline so knowledge would survive across generations.
+            [Chapter 3: Enduring Legacy]
+            Even centuries after the caliphate fragmented, the intellectual bridge built in Andalusia transformed European universities and inspired a lasting dialogue between civilizations.
+        """.trimIndent()
+
+        val initialShortScenes = List(6) { idx ->
+            DocumentaryScene(
+                orderIndex = idx,
+                chapterTitle = "Generic Chapter",
+                sceneTitle = "Scene ${idx + 1}",
+                narrationText = "Shortened summary.",
+                durationSeconds = 10
+            )
+        }
+
+        val aligned = ScriptVoiceoverAutomationEngine.alignScenesToFullScript(
+            scenes = initialShortScenes,
+            fullScript = fullMultiChapterScript,
+            fallbackChapters = listOf("Opening", "Middle", "End"),
+            preset = NarrationPreset.CALM_MALE_ENGLISH
+        )
+
+        assertTrue(aligned.size >= 3)
+        val chaptersOut = aligned.map { it.chapterTitle }.distinct()
+        assertTrue(chaptersOut.any { it.contains("Dawn of Andalusia") })
+        assertTrue(chaptersOut.any { it.contains("Libraries and Translation") })
+        assertTrue(chaptersOut.any { it.contains("Enduring Legacy") })
+
+        val combinedNarration = aligned.joinToString(" ") { it.narrationText }
+        assertTrue(combinedNarration.contains("Guadalquivir river"))
+        assertTrue(combinedNarration.contains("hundreds of thousands of manuscripts"))
+        assertTrue(combinedNarration.contains("dialogue between civilizations"))
+
+        val summary = ScriptVoiceoverAutomationEngine.computeVoiceoverSummary(aligned, NarrationPreset.CALM_MALE_ENGLISH)
+        assertEquals(3, summary.chapterCount)
+        assertTrue(summary.totalWords >= 80)
+        assertTrue(summary.estimatedSeconds >= 35)
+    }
+
+    @Test
+    fun urduSubtitles_progressAcrossUrduSentenceTerminators() {
+        val longUrduCaption =
+            "آٹھویں صدی عیسوی میں بغداد کی گلیاں علم اور حکمت کے نور سے جگمگا رہی تھیں۔ " +
+                "بیت الحکمت کے عظیم کتب خانے میں دنیا بھر کے دانشور قدیم سائنسی مخطوطات پر تحقیق کرتے تھے۔ " +
+                "کیا آپ جانتے ہیں کہ اسی عہد نے جدید ریاضی اور فلکیات کی بنیاد رکھی؟"
+        val startSub = DocumentaryExportEngine.selectSubtitleSliceForProgress(longUrduCaption, 0.05f)
+        val endSub = DocumentaryExportEngine.selectSubtitleSliceForProgress(longUrduCaption, 0.90f)
+        assertTrue(startSub.startsWith("آٹھویں صدی"))
+        assertTrue(endSub.contains("جدید ریاضی"))
     }
 }

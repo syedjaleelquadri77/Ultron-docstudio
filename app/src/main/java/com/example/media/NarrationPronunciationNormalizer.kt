@@ -12,7 +12,7 @@ object NarrationPronunciationNormalizer {
     private val MARKDOWN_REGEX = Regex("[*_`~#]+")
     private val BRACKET_CITATION_REGEX = Regex("\\[[0-9,\\s\\-–]+\\]")
     private val MULTISPACE_REGEX = Regex("\\s+")
-    private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?।॥])\\s+|\\n+")
+    private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?।॥۔؟])\\s+|\\n+")
 
     fun normalizeForSpeech(
         rawText: String,
@@ -34,11 +34,12 @@ object NarrationPronunciationNormalizer {
             .replace("’", "'")
 
         val isHindi = preset.languageTag.startsWith("hi", ignoreCase = true)
+        val isUrdu = preset.languageTag.startsWith("ur", ignoreCase = true)
 
-        if (isHindi) {
-            text = normalizeHindiTerms(text)
-        } else {
-            text = normalizeEnglishTerms(text)
+        text = when {
+            isHindi -> normalizeHindiTerms(text)
+            isUrdu -> normalizeUrduTerms(text)
+            else -> normalizeEnglishTerms(text)
         }
 
         // Apply optional project-level pronunciation guide pairs like "Al-Khwarizmi: al-KWAH-riz-mee"
@@ -97,8 +98,8 @@ object NarrationPronunciationNormalizer {
             if (sentence.length <= 190) {
                 chunks.add(sentence)
             } else {
-                // Sub-split extra-long sentences cleanly at commas so breathing stays calm and smooth
-                val clauses = sentence.split(Regex("(?<=,)\\s+"))
+                // Sub-split extra-long sentences cleanly at commas (Latin & Urdu) so breathing stays calm and smooth
+                val clauses = sentence.split(Regex("(?<=[,،])\\s+"))
                 var buffer = StringBuilder()
                 for (clause in clauses) {
                     if (buffer.isNotEmpty() && buffer.length + clause.length + 1 > 175) {
@@ -184,6 +185,29 @@ object NarrationPronunciationNormalizer {
         t = t.replace("&", " और ")
         // Ensure Devanagari sentence terminator has trailing space for clean breathing pause
         t = t.replace(Regex("।(\\S)"), "। $1")
+        return t
+    }
+
+    private fun normalizeUrduTerms(input: String): String {
+        var t = input
+        // Common Urdu historical markers, titles, and units for smooth natural pronunciation
+        t = t.replace(Regex("\\bB\\.C\\.E\\.?", RegexOption.IGNORE_CASE), "قبل مسیح")
+        t = t.replace(Regex("\\bBCE\\b", RegexOption.IGNORE_CASE), "قبل مسیح")
+        t = t.replace(Regex("\\bBC\\b", RegexOption.IGNORE_CASE), "قبل مسیح")
+        t = t.replace(Regex("\\bC\\.E\\.?", RegexOption.IGNORE_CASE), "عیسوی")
+        t = t.replace(Regex("\\bCE\\b", RegexOption.IGNORE_CASE), "عیسوی")
+        t = t.replace(Regex("\\bAD\\b", RegexOption.IGNORE_CASE), "عیسوی")
+        t = t.replace("ق۔م۔", "قبل مسیح")
+        t = t.replace("ق.م.", "قبل مسیح")
+        t = t.replace(Regex("\\bDr\\.", RegexOption.IGNORE_CASE), "ڈاکٹر ")
+        t = t.replace(Regex("\\bProf\\.", RegexOption.IGNORE_CASE), "پروفیسر ")
+        t = t.replace(Regex("\\b(\\d+)\\s*km\\b", RegexOption.IGNORE_CASE), "$1 کلومیٹر")
+        t = t.replace(Regex("(\\d+)\\s*%"), "$1 فیصد")
+        t = t.replace("&", " اور ")
+        // Ensure Urdu full stop and question mark always have clean spacing for soothing pauses
+        t = t.replace(Regex("۔(\\S)"), "۔ $1")
+        t = t.replace(Regex("؟(\\S)"), "؟ $1")
+        t = t.replace(Regex("،(\\S)"), "، $1")
         return t
     }
 }

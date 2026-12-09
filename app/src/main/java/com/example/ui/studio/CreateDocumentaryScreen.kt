@@ -1,8 +1,12 @@
 package com.example.ui.studio
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -156,20 +160,42 @@ fun CreateDocumentaryScreen(
     var voiceFilterTab by remember {
         mutableIntStateOf(
             when {
+                draft.narrationPreset.languageTag.startsWith("ur", ignoreCase = true) -> 2
                 draft.narrationPreset.languageTag.startsWith("hi", ignoreCase = true) -> 1
                 draft.narrationPreset.languageTag.startsWith("en", ignoreCase = true) && draft.narrationPreset.isMale -> 0
-                else -> 2
+                else -> 3
             }
         )
     }
 
-    // Automatically sync the voice tab whenever script auto-suggestion selects Hindi/English/Other voice
+    // Automatically sync the voice tab whenever script auto-suggestion selects Urdu/Hindi/English/Other voice
     LaunchedEffect(draft.narrationPreset) {
         voiceFilterTab = when {
+            draft.narrationPreset.languageTag.startsWith("ur", ignoreCase = true) -> 2
             draft.narrationPreset.languageTag.startsWith("hi", ignoreCase = true) -> 1
             draft.narrationPreset.languageTag.startsWith("en", ignoreCase = true) && draft.narrationPreset.isMale -> 0
-            else -> 2
+            else -> 3
         }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        onStartProduction()
+    }
+
+    fun startProductionWithNotificationCheck() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        onStartProduction()
     }
 
     // Zero-permission Android Photo Picker for reference images & videos (Play Policy compliant)
@@ -443,11 +469,12 @@ fun CreateDocumentaryScreen(
                 }
             }
 
-            // 4. CINEMATIC & MULTILINGUAL NARRATION PRESETS (FREE HINDI & ENGLISH MALE VOICES)
+            // 4. CINEMATIC & MULTILINGUAL NARRATION PRESETS (FREE URDU JALEEL, HINDI & ENGLISH MALE VOICES)
             item {
                 val visiblePresets = when (voiceFilterTab) {
                     0 -> NarrationPreset.englishMalePresets
                     1 -> NarrationPreset.hindiMalePresets
+                    2 -> NarrationPreset.urduMalePresets
                     else -> NarrationPreset.entries
                 }
                 StudioSectionCard(
@@ -466,7 +493,7 @@ fun CreateDocumentaryScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf("English Male", "Hindi Male (हिन्दी)", "All Voices").forEachIndexed { idx, label ->
+                            listOf("English Male", "Hindi Male (हिन्दी)", "Urdu Male (اردو)", "All Voices").forEachIndexed { idx, label ->
                                 FilterChip(
                                     selected = voiceFilterTab == idx,
                                     onClick = { voiceFilterTab = idx },
@@ -803,7 +830,7 @@ fun CreateDocumentaryScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     Button(
-                        onClick = onStartProduction,
+                        onClick = { startProductionWithNotificationCheck() },
                         enabled = !productionProgress.active,
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(

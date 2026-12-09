@@ -31,6 +31,8 @@ import com.example.model.DocumentaryScene
 import com.example.model.OutputFormat
 import com.example.model.TransitionMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -84,7 +86,7 @@ object DocumentaryExportEngine {
         options: VideoStitchOptions = VideoStitchOptions()
     ): Int {
         if (scenes.isEmpty()) return 0
-        val totalScenesSec = scenes.sumOf { it.durationSeconds.coerceIn(4, 240) }
+        val totalScenesSec = scenes.sumOf { it.durationSeconds.coerceIn(4, 300) }
         val intro = if (options.includeIntroSlate) INTRO_SECONDS else 0
         val outro = if (options.includeOutroCredits) OUTRO_SECONDS else 0
         return intro + totalScenesSec + outro
@@ -92,12 +94,13 @@ object DocumentaryExportEngine {
 
     fun buildSrtContent(
         scenes: List<DocumentaryScene>,
-        includeIntroSlate: Boolean = true
+        includeIntroSlate: Boolean = true,
+        sceneDurationsOverride: List<Int>? = null
     ): String {
         val sb = StringBuilder()
         var cursorSec = if (includeIntroSlate) INTRO_SECONDS else 0
         scenes.forEachIndexed { idx, scene ->
-            val duration = scene.durationSeconds.coerceIn(4, 240)
+            val duration = (sceneDurationsOverride?.getOrNull(idx) ?: scene.durationSeconds).coerceIn(4, 300)
             val start = formatSrtTime(cursorSec)
             val end = formatSrtTime(cursorSec + duration)
             sb.appendLine(idx + 1)
@@ -172,41 +175,49 @@ object DocumentaryExportEngine {
         val dir = File(context.filesDir, "documentaries/${project.id.ifBlank { "export" }}")
         if (!dir.exists()) dir.mkdirs()
 
-        val subtitleFile = File(dir, "subtitles.srt")
-        subtitleFile.writeText(buildSrtContent(scenes, includeIntroSlate = options.includeIntroSlate))
-
         val screenplayFile = File(dir, "screenplay_and_sources.md")
         screenplayFile.writeText(buildScreenplayMarkdown(project, scenes))
 
         val videoFile = File(dir, "ultron_documentary.mp4")
 
-        // Pre-compute exact full-length scene audio windows without shrinking long documentaries
-        var cursorSec = if (options.includeIntroSlate) INTRO_SECONDS.toFloat() else 0f
-        val audioWindows = mutableListOf<SceneAudioWindow>()
-        scenes.forEach { scene ->
-            val fullDur = scene.durationSeconds.coerceIn(4, 240).toFloat()
-            audioWindows.add(SceneAudioWindow(scene, cursorSec, fullDur))
-            cursorSec += fullDur
-        }
-        val totalVideoSec = cursorSec + (if (options.includeOutroCredits) OUTRO_SECONDS.toFloat() else 0f)
+        val introSec = if (options.includeIntroSlate) INTRO_SECONDS else 0
+        val outroSec = if (options.includeOutroCredits) OUTRO_SECONDS else 0
 
-        val encodedAudio = if (options.includeNarrationAudio) {
+        val syncedNarration = if (options.includeNarrationAudio) {
             val chosenVoice = options.overrideNarrationPreset ?: project.narrationEnum()
-            NarrationTrackMuxer.buildAlignedNarrationAacTrack(
+            NarrationTrackMuxer.buildSyncedFullLengthNarrationTrack(
                 context = context,
-                windows = audioWindows,
-                totalDurationSeconds = totalVideoSec,
+                scenes = scenes,
+                introSeconds = introSec,
+                outroSeconds = outroSec,
                 preset = chosenVoice,
                 pronunciationGuide = project.pronunciationGuide,
                 onProgress = { msg -> onProgress(0.05f, msg) }
             )
-        } else null
+        } else {
+            val durations = scenes.map { it.durationSeconds.coerceIn(4, 300) }
+            SyncedNarrationResult(
+                encodedAudio = null,
+                effectiveSceneDurationsSec = durations,
+                totalDurationSeconds = (introSec + durations.sum() + outroSec).toFloat()
+            )
+        }
+
+        val subtitleFile = File(dir, "subtitles.srt")
+        subtitleFile.writeText(
+            buildSrtContent(
+                scenes = scenes,
+                includeIntroSlate = options.includeIntroSlate,
+                sceneDurationsOverride = syncedNarration.effectiveSceneDurationsSec
+            )
+        )
 
         renderMp4Video(
             project = project,
             scenes = scenes,
+            effectiveSceneDurationsSec = syncedNarration.effectiveSceneDurationsSec,
             options = options,
-            encodedAudio = encodedAudio,
+            encodedAudio = syncedNarration.encodedAudio,
             outputFile = videoFile,
             onProgress = onProgress
         )
@@ -264,12 +275,58 @@ object DocumentaryExportEngine {
         }
     }
 
+    /**
+     * Zero-permission save to Pictures/UltronDocStudio via MediaStore on Android 10+ (API 29+).
+     */
+    suspend fun saveImageToDeviceGallery(
+        context: Context,
+        imageFile: File,
+        title: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(imageFile.exists()) { "Generated image file was not found." }
+            val safeTitle = title
+                .replace(Regex("[^A-Za-z0-9_\\- ]"), "")
+                .trim()
+                .replace(Regex("\\s+"), "_")
+                .take(40)
+                .ifBlank { "Ultron_Gemini_Frame" }
+            val displayName = "${safeTitle}_${System.currentTimeMillis() / 1000}.png"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/UltronDocStudio")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("Could not create image entry in Pictures folder.")
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(imageFile).use { input -> input.copyTo(out) }
+                } ?: throw IllegalStateException("Could not write image stream to Pictures folder.")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                "Saved to Pictures/UltronDocStudio/$displayName"
+            } else {
+                val externalPictures = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                    ?: context.filesDir
+                val target = File(externalPictures, displayName)
+                imageFile.copyTo(target, overwrite = true)
+                "Saved image to ${target.name}"
+            }
+        }
+    }
+
     fun getShareUri(context: Context, file: File): Uri =
         FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 
-    private fun renderMp4Video(
+    private suspend fun renderMp4Video(
         project: DocumentaryProject,
         scenes: List<DocumentaryScene>,
+        effectiveSceneDurationsSec: List<Int>,
         options: VideoStitchOptions,
         encodedAudio: EncodedAudioTrack?,
         outputFile: File,
@@ -287,7 +344,9 @@ object DocumentaryExportEngine {
             OutputFormat.SHORTS_9_16 -> 960
             OutputFormat.SQUARE_1_1 -> 720
         }
-        val estimatedTotalSec = estimateTotalDurationSeconds(scenes, options)
+        val introSec = if (options.includeIntroSlate) INTRO_SECONDS else 0
+        val outroSec = if (options.includeOutroCredits) OUTRO_SECONDS else 0
+        val estimatedTotalSec = introSec + effectiveSceneDurationsSec.sum() + outroSec
         val fps = selectAdaptiveFps(estimatedTotalSec)
         val bitRate = if (fps >= 20) 3_600_000 else 2_800_000
         val colorGrade = options.overrideColorGrade ?: project.colorGradeEnum()
@@ -341,11 +400,17 @@ object DocumentaryExportEngine {
 
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) codec.signalEndOfInputStream()
+                var eosEmptyPolls = 0
                 while (true) {
                     val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                     when {
                         outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                             if (!endOfStream) break
+                            eosEmptyPolls++
+                            if (eosEmptyPolls > 400) {
+                                flushAudioUpTo(Long.MAX_VALUE)
+                                break
+                            }
                         }
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
@@ -413,9 +478,10 @@ object DocumentaryExportEngine {
             var currentBitmap: Bitmap? = scenes.firstOrNull()?.let { loadSampledBitmap(it.localImagePath, width, height) }
             try {
                 scenes.forEachIndexed { idx, scene ->
+                    currentCoroutineContext().ensureActive()
                     val nextScene = scenes.getOrNull(idx + 1)
                     val nextBitmap = nextScene?.let { loadSampledBitmap(it.localImagePath, width, height) }
-                    val sceneDurationSec = scene.durationSeconds.coerceIn(4, 240)
+                    val sceneDurationSec = (effectiveSceneDurationsSec.getOrNull(idx) ?: scene.durationSeconds).coerceIn(4, 300)
                     val totalSceneFrames = (fps * sceneDurationSec).coerceAtLeast(fps * 4)
                     val transitionCount = if (nextScene != null) minOf(configuredTransitionFrames, totalSceneFrames / 3) else 0
                     val bodyFrames = (totalSceneFrames - transitionCount).coerceAtLeast(1)
@@ -427,6 +493,7 @@ object DocumentaryExportEngine {
 
                     // Main scene body with smooth eased camera motion & progressive subtitles
                     for (f in 0 until bodyFrames) {
+                        if (f % fps == 0) currentCoroutineContext().ensureActive()
                         val progress = f.toFloat() / totalSceneFrames.toFloat()
                         val entryFade = if (idx == 0 && f < (fps / 2).coerceAtLeast(6)) {
                             smoothStep(f / (fps / 2f).coerceAtLeast(6f))
@@ -495,7 +562,9 @@ object DocumentaryExportEngine {
             }
 
             drainEncoder(true)
-            onProgress(1f, "Stitched ${scenes.size} scenes into final 24fps MP4 video.")
+            onProgress(1f, "Stitched ${scenes.size} scenes into final ${fps}fps MP4 video.")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "MP4 export failed", e)
             throw e
@@ -776,7 +845,7 @@ object DocumentaryExportEngine {
     internal fun selectSubtitleSliceForProgress(fullCaption: String, progress: Float): String {
         if (fullCaption.length <= 150) return fullCaption
         val sentences = fullCaption
-            .split(Regex("(?<=[.!?।॥])\\s+"))
+            .split(Regex("(?<=[.!?।॥۔؟])\\s+"))
             .map { it.trim() }
             .filter { it.isNotBlank() }
         if (sentences.size <= 1) return fullCaption.take(170)

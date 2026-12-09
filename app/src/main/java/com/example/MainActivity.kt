@@ -141,6 +141,7 @@ private fun AuthenticatedStudioShell(
     val draft by viewModel.draft.collectAsStateWithLifecycle()
     val productionProgress by viewModel.productionProgress.collectAsStateWithLifecycle()
     val storyboardCreatorState by viewModel.storyboardCreatorState.collectAsStateWithLifecycle()
+    val geminiImageState by viewModel.geminiImageState.collectAsStateWithLifecycle()
     val busySceneIds by viewModel.busySceneIds.collectAsStateWithLifecycle()
     val sceneErrors by viewModel.sceneErrors.collectAsStateWithLifecycle()
     val qcRunning by viewModel.qcRunning.collectAsStateWithLifecycle()
@@ -165,15 +166,26 @@ private fun AuthenticatedStudioShell(
         DocumentaryWorkspaceScreen(
             project = activeProject,
             scenes = activeScenes,
+            userEmail = userEmail,
+            snackbarHostState = snackbarHostState,
             storyboardCreatorState = storyboardCreatorState,
+            geminiImageState = geminiImageState,
             busySceneIds = busySceneIds,
             sceneErrors = sceneErrors,
             qcRunning = qcRunning,
             exportState = exportState,
             onBack = { viewModel.closeProject() },
+            onSwitchGoogleAccount = {
+                signOutUser(
+                    credentialManager = credentialManager,
+                    scope = scope,
+                    onSignOutComplete = onSignedOut
+                )
+            },
             onUpdateSettings = { grade, sound, narration ->
                 viewModel.updateActiveProjectSettings(grade, sound, narration)
             },
+            onSyncFullScriptVoiceover = { viewModel.autoSyncFullScriptVoiceover() },
             onExportDocumentary = { viewModel.exportDocumentary(context) },
             onStitchFinalVideo = { selectedScenes, options ->
                 viewModel.exportDocumentary(context, selectedScenes, options)
@@ -188,8 +200,22 @@ private fun AuthenticatedStudioShell(
                 viewModel.buildStoryboardFromScript(context, script, frameCount, transition, autoRender)
             },
             onGenerateMissingFrames = { viewModel.generateAllMissingFrames(context) },
-            onCancelStoryboardCreator = { viewModel.cancelStoryboardCreator() },
+            onCancelStoryboardCreator = { viewModel.cancelStoryboardCreator(context) },
             onDismissStoryboardError = { viewModel.dismissStoryboardCreatorError() },
+            onDraftGeminiPrompt = { scene, beat, style, onDrafted ->
+                viewModel.draftGeminiPromptFromScript(scene, beat, style, onDrafted)
+            },
+            onGenerateGeminiImage = { prompt, style, fmt, modelOption ->
+                viewModel.generateManualGeminiImage(context, prompt, style, fmt, modelOption)
+            },
+            onApplyGeminiImageToScene = { scene, imagePath ->
+                viewModel.applyGeminiImageToScene(scene, imagePath)
+            },
+            onBatchGenerateMissingWithGemini = { modelOption, fmt ->
+                viewModel.batchGenerateMissingWithGemini(context, modelOption, fmt)
+            },
+            onCancelGeminiTask = { viewModel.cancelGeminiImageTask(context) },
+            onDismissGeminiError = { viewModel.dismissGeminiImageError() },
             onUpdateTransitionAndMotion = { scene, transition, motion ->
                 viewModel.updateSceneTransitionAndMotion(scene, transition, motion)
             },
@@ -296,7 +322,7 @@ private fun AuthenticatedStudioShell(
                                 // Project opens automatically once assembled
                             }
                         },
-                        onCancelProduction = viewModel::cancelProduction,
+                        onCancelProduction = { viewModel.cancelProduction(context) },
                         onDismissError = viewModel::dismissProductionError
                     )
                 } else {

@@ -1,11 +1,17 @@
 package com.example.ui.workspace
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -82,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.ai.ScriptAutoSuggestEngine
+import com.example.ai.ScriptVoiceoverAutomationEngine
 import com.example.media.DocumentaryAudioEngine
 import com.example.media.DocumentaryExportEngine
 import com.example.media.VideoStitchOptions
@@ -130,7 +137,14 @@ fun FinalVideoAssemblyTab(
         mutableStateOf(project.narrationEnum())
     }
     var voiceFilterTab by remember(project.id) {
-        mutableIntStateOf(if (project.narrationEnum().languageName == "Hindi") 1 else 0) // 0=EN Male, 1=HI Male, 2=All
+        mutableIntStateOf(
+            when {
+                project.narrationEnum().languageTag.startsWith("ur", ignoreCase = true) -> 2
+                project.narrationEnum().languageTag.startsWith("hi", ignoreCase = true) -> 1
+                project.narrationEnum().languageTag.startsWith("en", ignoreCase = true) && project.narrationEnum().isMale -> 0
+                else -> 3
+            }
+        )
     }
     var includeIntro by remember(project.id) { mutableStateOf(true) }
     var includeOutro by remember(project.id) { mutableStateOf(true) }
@@ -186,6 +200,10 @@ fun FinalVideoAssemblyTab(
         )
     }
 
+    val voiceoverSummary = remember(connectedScenes, selectedVoice) {
+        ScriptVoiceoverAutomationEngine.computeVoiceoverSummary(connectedScenes, selectedVoice)
+    }
+
     val estimatedDurationSec = remember(connectedScenes, stitchOptions) {
         DocumentaryExportEngine.estimateTotalDurationSeconds(connectedScenes, stitchOptions)
     }
@@ -193,6 +211,30 @@ fun FinalVideoAssemblyTab(
         val m = estimatedDurationSec / 60
         val s = estimatedDurationSec % 60
         String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    var pendingStitchAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val stitchNotifLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        val action = pendingStitchAction
+        pendingStitchAction = null
+        action?.invoke()
+    }
+
+    fun startStitchWithNotificationCheck(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                pendingStitchAction = action
+                stitchNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        action()
     }
 
     val readyArtifacts = exportState.artifacts
@@ -476,9 +518,10 @@ fun FinalVideoAssemblyTab(
                                     selectedGrade = scriptMatch.colorGrade
                                     selectedVoice = scriptMatch.narrationPreset
                                     voiceFilterTab = when {
+                                        scriptMatch.narrationPreset.languageTag.startsWith("ur", ignoreCase = true) -> 2
                                         scriptMatch.narrationPreset.languageTag.startsWith("hi", ignoreCase = true) -> 1
                                         scriptMatch.narrationPreset.languageTag.startsWith("en", ignoreCase = true) && scriptMatch.narrationPreset.isMale -> 0
-                                        else -> 2
+                                        else -> 3
                                     }
                                     if (!exportState.exporting) {
                                         onApplyTransitionToAll(scriptMatch.preferredTransition)
@@ -588,13 +631,19 @@ fun FinalVideoAssemblyTab(
                                     Text("Test Voice", maxLines = 1, softWrap = false)
                                 }
                             }
+                            Text(
+                                text = "Full Automated Voiceover: ${voiceoverSummary.totalWords} words across ${voiceoverSummary.chapterCount} chapters (~${voiceoverSummary.formattedRuntime}) — never clipped or shortened.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VerifiedEmerald
+                            )
+                            Spacer(Modifier.height(6.dp))
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                listOf("English Male", "Hindi Male (हिन्दी)", "All Voices").forEachIndexed { idx, label ->
+                                listOf("English Male", "Hindi Male (हिन्दी)", "Urdu Male (اردو)", "All Voices").forEachIndexed { idx, label ->
                                     FilterChip(
                                         selected = voiceFilterTab == idx,
                                         onClick = { voiceFilterTab = idx },
@@ -606,6 +655,7 @@ fun FinalVideoAssemblyTab(
                             val visibleVoices = when (voiceFilterTab) {
                                 0 -> NarrationPreset.englishMalePresets
                                 1 -> NarrationPreset.hindiMalePresets
+                                2 -> NarrationPreset.urduMalePresets
                                 else -> NarrationPreset.entries
                             }
                             Row(
@@ -666,9 +716,11 @@ fun FinalVideoAssemblyTab(
                     } else {
                         Button(
                             onClick = {
-                                showInlinePlayer = false
-                                savedMoviesMessage = null
-                                onStitchFinalVideo(connectedScenes, stitchOptions)
+                                startStitchWithNotificationCheck {
+                                    showInlinePlayer = false
+                                    savedMoviesMessage = null
+                                    onStitchFinalVideo(connectedScenes, stitchOptions)
+                                }
                             },
                             enabled = connectedScenes.isNotEmpty(),
                             shape = RoundedCornerShape(12.dp),
