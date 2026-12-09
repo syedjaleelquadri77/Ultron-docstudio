@@ -8,7 +8,10 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 private const val TAG = "AppCheckInit"
 
@@ -25,6 +28,9 @@ object AppCheckDiagnostics {
 
     @Volatile
     var lastTokenError: String? = null
+
+    @Volatile
+    var lastTokenVerifiedAtMs: Long = 0L
 }
 
 private val appCheckInstalled = AtomicBoolean(false)
@@ -37,6 +43,8 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
 
         val siteKey = resolveRecaptchaSiteKey(appContext)
+        val appCheck = FirebaseAppCheck.getInstance()
+        appCheck.setTokenAutoRefreshEnabled(true)
 
         if (BuildConfig.DEBUG) {
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
@@ -59,7 +67,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     .putBoolean(HARNESS_TOKEN_CONFIGURED_KEY, true)
                     .commit()
                 Log.d(TAG, "App Check debug secret configured successfully.")
-                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                appCheck.installAppCheckProviderFactory(
                     DebugAppCheckProviderFactory.getInstance()
                 )
                 appCheckInstalled.set(true)
@@ -68,7 +76,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 Log.d(TAG, "DebugAppCheckProviderFactory installed.")
             } else if (!appCheckInstalled.get()) {
                 if (harnessPrefs.getBoolean(HARNESS_TOKEN_CONFIGURED_KEY, false)) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    appCheck.installAppCheckProviderFactory(
                         DebugAppCheckProviderFactory.getInstance()
                     )
                     appCheckInstalled.set(true)
@@ -77,8 +85,8 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     Log.d(TAG, "DebugAppCheckProviderFactory installed with persisted harness secret.")
                 } else if (!siteKey.isNullOrBlank()) {
                     // Standalone device running a debug APK without a harness debug token:
-                    // use provisioned reCAPTCHA Enterprise attestation so Firebase AI Logic succeeds.
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    // use provisioned reCAPTCHA Enterprise attestation.
+                    appCheck.installAppCheckProviderFactory(
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
                     appCheckInstalled.set(true)
@@ -87,7 +95,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed for standalone debug device.")
                 } else {
                     Log.w(TAG, "No debug token in Intent extra and no recaptcha_site_key; falling back to DebugAppCheckProviderFactory.")
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    appCheck.installAppCheckProviderFactory(
                         DebugAppCheckProviderFactory.getInstance()
                     )
                     appCheckInstalled.set(true)
@@ -97,7 +105,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             }
         } else if (!appCheckInstalled.get()) {
             if (!siteKey.isNullOrBlank()) {
-                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                appCheck.installAppCheckProviderFactory(
                     RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                 )
                 appCheckInstalled.set(true)
@@ -115,12 +123,59 @@ fun configureAppCheck(context: Context, intent: Intent?) {
     }
 }
 
+/**
+ * Awaits a real App Check token before firing Firebase AI Logic calls so cold-start
+ * reCAPTCHA initialization finishes instead of racing and sending an invalid placeholder token.
+ */
+suspend fun ensureAppCheckTokenReady(
+    forceRefresh: Boolean = false,
+    timeoutMs: Long = 6_500L
+): Pair<Boolean, String?> {
+    // Skip re-awaiting if we recently obtained a verified token and aren't forcing refresh
+    if (!forceRefresh && AppCheckDiagnostics.lastTokenVerifiedAtMs > 0L &&
+        (System.currentTimeMillis() - AppCheckDiagnostics.lastTokenVerifiedAtMs) < 120_000L
+    ) {
+        return true to null
+    }
+    return withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine { cont ->
+            try {
+                FirebaseAppCheck.getInstance()
+                    .getAppCheckToken(forceRefresh)
+                    .addOnSuccessListener { tokenResult ->
+                        val token = tokenResult.token
+                        if (token.isNotBlank()) {
+                            AppCheckDiagnostics.lastTokenError = null
+                            AppCheckDiagnostics.lastTokenVerifiedAtMs = System.currentTimeMillis()
+                            if (cont.isActive) cont.resume(true to null)
+                        } else {
+                            val err = "Empty App Check token returned (${AppCheckDiagnostics.providerMode})."
+                            AppCheckDiagnostics.lastTokenError = err
+                            if (cont.isActive) cont.resume(false to err)
+                        }
+                    }
+                    .addOnFailureListener { e ->
+                        val err = e.localizedMessage ?: e.javaClass.simpleName
+                        AppCheckDiagnostics.lastTokenError = err
+                        Log.w(TAG, "App Check token fetch failed (${AppCheckDiagnostics.providerMode}): $err", e)
+                        if (cont.isActive) cont.resume(false to err)
+                    }
+            } catch (e: Exception) {
+                val err = e.localizedMessage ?: e.javaClass.simpleName
+                AppCheckDiagnostics.lastTokenError = err
+                if (cont.isActive) cont.resume(false to err)
+            }
+        }
+    } ?: (false to "App Check token fetch timed out (${AppCheckDiagnostics.providerMode}).")
+}
+
 private fun prewarmAppCheckToken() {
     try {
         FirebaseAppCheck.getInstance()
             .getAppCheckToken(false)
             .addOnSuccessListener {
                 AppCheckDiagnostics.lastTokenError = null
+                AppCheckDiagnostics.lastTokenVerifiedAtMs = System.currentTimeMillis()
                 Log.d(TAG, "App Check token pre-warmed successfully (${AppCheckDiagnostics.providerMode}).")
             }
             .addOnFailureListener { e ->

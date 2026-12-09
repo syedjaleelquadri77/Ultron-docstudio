@@ -30,8 +30,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BurstMode
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -39,11 +41,11 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -77,6 +79,7 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.ai.GeminiAccountPrefs
 import com.example.ai.GeminiImageModelOption
+import com.example.ai.PersonalGeminiClient
 import com.example.media.DocumentaryExportEngine
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
@@ -86,6 +89,8 @@ import com.example.service.GeminiImageStudioUiState
 import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.DisputedAmber
 import com.example.ui.theme.DocumentaryCrimson
+import com.example.ui.theme.FuturisticGlassCard
+import com.example.ui.theme.VerifiedContainer
 import com.example.ui.theme.VerifiedEmerald
 import kotlinx.coroutines.launch
 import java.io.File
@@ -96,11 +101,14 @@ fun GeminiImageStudioTab(
     scenes: List<DocumentaryScene>,
     userEmail: String,
     geminiState: GeminiImageStudioUiState,
+    initialSceneIndex: Int = 0,
     onSwitchGoogleAccount: () -> Unit,
     onDraftPromptFromScript: (DocumentaryScene?, String, HistoricalVisualStyle, (String) -> Unit) -> Unit,
     onGenerateGeminiImage: (String, HistoricalVisualStyle, OutputFormat, GeminiImageModelOption) -> Unit,
     onApplyImageToScene: (DocumentaryScene, String) -> Unit,
     onBatchGenerateMissingWithGemini: (GeminiImageModelOption, OutputFormat) -> Unit,
+    onGenerateGeminiChapterShortcut: (String, GeminiImageModelOption, OutputFormat) -> Unit,
+    onGenerateGeminiAllChaptersShortcut: (GeminiImageModelOption, OutputFormat) -> Unit,
     onCancelGeminiTask: () -> Unit,
     onDismissGeminiError: () -> Unit
 ) {
@@ -112,7 +120,12 @@ fun GeminiImageStudioTab(
     var apiKeyDraft by remember { mutableStateOf("") }
     var selectedModel by remember(context) { mutableStateOf(GeminiAccountPrefs.getPreferredImageModel(context)) }
 
-    var selectedSceneIndex by remember(project.id) { mutableIntStateOf(0) }
+    var selectedSceneIndex by remember(project.id) { mutableIntStateOf(initialSceneIndex.coerceAtLeast(0)) }
+    LaunchedEffect(initialSceneIndex) {
+        if (initialSceneIndex in scenes.indices) {
+            selectedSceneIndex = initialSceneIndex
+        }
+    }
     val selectedScene = scenes.getOrNull(selectedSceneIndex.coerceIn(0, (scenes.size - 1).coerceAtLeast(0)))
 
     var promptInput by remember(project.id) {
@@ -174,6 +187,15 @@ fun GeminiImageStudioTab(
             ?: ""
     }
 
+    val chapterGroups = remember(scenes) {
+        scenes.groupBy { it.chapterTitle.ifBlank { "Chapter 1" } }
+            .entries
+            .map { (title, list) ->
+                val readyCount = list.count { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
+                Triple(title, list, readyCount)
+            }
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -183,14 +205,7 @@ fun GeminiImageStudioTab(
     ) {
         // 1. GOOGLE GEMINI ACCOUNT CONNECTION CARD
         item(key = "gemini_account_card") {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+            FuturisticGlassCard(cornerRadius = 20.dp, contentPadding = 16.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -341,9 +356,134 @@ fun GeminiImageStudioTab(
                                     }
                                 }
                             ) {
-                                Icon(Icons.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Get or manage key at Google AI Studio")
+                            }
+                        }
+                    }
+                }
+            }
+
+        // 1B. ONE-TAP SHORTCUT: CREATE & APPLY GEMINI IMAGES BY CHAPTER ACCORDING TO SCRIPT
+        if (chapterGroups.isNotEmpty()) {
+            item(key = "gemini_chapter_shortcut_studio_card") {
+                FuturisticGlassCard(
+                    accentCyan = true,
+                    cornerRadius = 20.dp,
+                    contentPadding = 16.dp,
+                    modifier = Modifier.testTag("gemini_tab_chapter_shortcuts_card")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Bolt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "SHORTCUT • CREATE & APPLY BY CHAPTER",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = "Generate script-matched Gemini images & auto-apply to every chapter in background.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            runWithBackgroundNotificationPermission {
+                                onGenerateGeminiAllChaptersShortcut(selectedModel, selectedFormat)
+                            }
+                        },
+                        enabled = !geminiState.generating && !geminiState.batchRunning,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("gemini_tab_apply_all_chapters_button")
+                    ) {
+                        Icon(Icons.Filled.AutoAwesome, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "CREATE & APPLY EVERY CHAPTER (${chapterGroups.size} CHAPTERS)",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        chapterGroups.forEachIndexed { chIdx, (chapterTitle, chScenes, readyCount) ->
+                            val allReady = readyCount >= chScenes.size
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        1.dp,
+                                        if (allReady) VerifiedEmerald.copy(alpha = 0.45f)
+                                        else MaterialTheme.colorScheme.outlineVariant,
+                                        RoundedCornerShape(12.dp)
+                                    )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = chapterTitle,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${chScenes.size} scene(s) • $readyCount/${chScenes.size} applied • Script-synced",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (allReady) VerifiedEmerald else MaterialTheme.colorScheme.secondary
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            runWithBackgroundNotificationPermission {
+                                                onGenerateGeminiChapterShortcut(chapterTitle, selectedModel, selectedFormat)
+                                            }
+                                        },
+                                        enabled = !geminiState.generating && !geminiState.batchRunning,
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.testTag("gemini_tab_chapter_apply_$chIdx")
+                                    ) {
+                                        Icon(Icons.Filled.AutoAwesome, null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = if (allReady) "Refresh" else "Create & Apply",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -353,14 +493,7 @@ fun GeminiImageStudioTab(
 
         // 2. SCRIPT CHAPTER & SCENE BEAT SELECTOR
         item(key = "gemini_script_beat_selector") {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+            FuturisticGlassCard(cornerRadius = 20.dp, contentPadding = 16.dp) {
                     Text(
                         text = "1. SELECT SCRIPT SCENE & CHAPTER BEAT",
                         style = MaterialTheme.typography.labelSmall,
@@ -468,18 +601,10 @@ fun GeminiImageStudioTab(
                     }
                 }
             }
-        }
 
         // 3. MANUAL GEMINI PROMPT & MODEL CONTROLS
         item(key = "gemini_prompt_studio") {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+            FuturisticGlassCard(cornerRadius = 20.dp, contentPadding = 16.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -654,33 +779,120 @@ fun GeminiImageStudioTab(
                     }
 
                     if (!geminiState.errorMessage.isNullOrBlank()) {
+                        val isQuotaError = PersonalGeminiClient.isQuotaLimitZeroMessage(geminiState.errorMessage) ||
+                            geminiState.errorMessage.contains("429", ignoreCase = true) ||
+                            geminiState.errorMessage.contains("quota", ignoreCase = true) ||
+                            geminiState.errorMessage.contains("Free Tier", ignoreCase = true)
+                        val isAppCheckErr = PersonalGeminiClient.isAppCheckMessage(geminiState.errorMessage)
                         Spacer(Modifier.height(10.dp))
                         Surface(
                             color = CrimsonContainer,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, DocumentaryCrimson.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
                         ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(Icons.Filled.ErrorOutline, null, tint = DocumentaryCrimson, modifier = Modifier.size(18.dp))
-                                Text(
-                                    text = geminiState.errorMessage,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = onDismissGeminiError) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Dismiss error", modifier = Modifier.size(16.dp))
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.ErrorOutline,
+                                        null,
+                                        tint = DocumentaryCrimson,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(18.dp)
+                                    )
+                                    Text(
+                                        text = geminiState.errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = onDismissGeminiError) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Dismiss error", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                if (isQuotaError || isAppCheckErr) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (hasPersonalKey && isQuotaError) {
+                                            Button(
+                                                onClick = {
+                                                    GeminiAccountPrefs.clearPersonalApiKey(context)
+                                                    hasPersonalKey = false
+                                                    selectedModel = GeminiImageModelOption.NANO_BANANA_2_LITE
+                                                    GeminiAccountPrefs.setPreferredImageModel(context, selectedModel)
+                                                    onDismissGeminiError()
+                                                    if (promptInput.isNotBlank()) {
+                                                        runWithBackgroundNotificationPermission {
+                                                            onGenerateGeminiImage(promptInput, selectedStyle, selectedFormat, selectedModel)
+                                                        }
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("gemini_switch_ai_logic_retry_button")
+                                            ) {
+                                                Text("Use AI Logic & Retry", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    runCatching {
+                                                        context.startActivity(
+                                                            Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))
+                                                        )
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.testTag("gemini_open_billing_button")
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Billing", maxLines = 1, softWrap = false)
+                                            }
+                                        } else if (isAppCheckErr) {
+                                            Button(
+                                                onClick = { showApiKeyPanel = true },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("gemini_open_key_recovery_button")
+                                            ) {
+                                                Icon(Icons.Filled.Key, null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Connect Google AI Studio Key")
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    runCatching {
+                                                        context.startActivity(
+                                                            Intent(Intent.ACTION_VIEW, Uri.parse("https://ai.dev/rate-limit"))
+                                                        )
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Check Quota & Billing")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
         // 4. GENERATED IMAGE PREVIEW & APPLY TO SCENE / SAVE TO GALLERY
         if (previewImagePath.isNotBlank()) {

@@ -55,6 +55,8 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
+import com.example.ui.theme.FuturisticGlassCard
+import com.example.ui.theme.FuturisticStudioBackdrop
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -191,11 +193,7 @@ fun AuthScreen(
         )
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-    ) {
+    FuturisticStudioBackdrop {
         Image(
             painter = painterResource(id = R.drawable.img_studio_hero_1796332836358),
             contentDescription = "Ultron Documentary Studio backdrop",
@@ -211,8 +209,8 @@ fun AuthScreen(
                 .background(
                     Brush.verticalGradient(
                         0.0f to Color.Black.copy(alpha = 0.25f),
-                        0.38f to MaterialTheme.colorScheme.background.copy(alpha = 0.88f),
-                        0.60f to MaterialTheme.colorScheme.background
+                        0.38f to MaterialTheme.colorScheme.background.copy(alpha = 0.85f),
+                        0.62f to MaterialTheme.colorScheme.background.copy(alpha = 0.94f)
                     )
                 )
         )
@@ -227,29 +225,29 @@ fun AuthScreen(
             verticalArrangement = Arrangement.Bottom
         ) {
             Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                shape = RoundedCornerShape(999.dp),
                 modifier = Modifier.border(
                     1.dp,
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
-                    RoundedCornerShape(8.dp)
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f),
+                    RoundedCornerShape(999.dp)
                 )
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Filled.MovieCreation,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "ULTRON AI • ADVANCED DOCUMENTARY MODE",
+                        text = "ULTRON AI • QUANTUM DOCUMENTARY STUDIO",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        color = MaterialTheme.colorScheme.secondary
                     )
                 }
             }
@@ -272,15 +270,17 @@ fun AuthScreen(
 
             Spacer(Modifier.height(22.dp))
 
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                AuthFeatureHighlight(
-                    icon = Icons.Filled.Verified,
-                    text = "Verified citations & transparent reconstruction labels"
-                )
-                AuthFeatureHighlight(
-                    icon = Icons.Filled.AutoAwesome,
-                    text = "10-stage autonomous production & cloud project vault"
-                )
+            FuturisticGlassCard(accentCyan = true, cornerRadius = 18.dp, contentPadding = 14.dp) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AuthFeatureHighlight(
+                        icon = Icons.Filled.Verified,
+                        text = "Verified citations, Urdu Jaleel & cinematic FX mastering"
+                    )
+                    AuthFeatureHighlight(
+                        icon = Icons.Filled.AutoAwesome,
+                        text = "10-stage autonomous production & chapter Gemini art shortcuts"
+                    )
+                }
             }
 
             Spacer(Modifier.height(28.dp))

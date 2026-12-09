@@ -293,27 +293,38 @@ enum class NarrationPreset(
         auditionSample = "प्राचीन पांडुलिपियों और पुरातत्व प्रमाणों के माध्यम से आज हम अतीत के अनसुने अध्यायों को देखते हैं।"
     ),
 
-    // --- FREE URDU MALE VOICES (SMOOTH, SOOTHING & LITERARY — اردو) ---
+    // --- FREE URDU MALE VOICES (SMOOTH, SOOTHING, DEEP MALE & LITERARY — اردو) ---
     URDU_SOOTHING_JALEEL(
         displayName = "Jaleel — Smooth Soothing Male (اردو)",
         languageTag = "ur-PK",
         languageName = "Urdu",
-        voiceDirection = "Smooth, warm, deeply soothing Urdu male documentary voice (Jaleel) with gentle calm cadence and crystal-clear classical pronunciation.",
-        ttsPitch = 0.88f,
-        ttsSpeechRate = 0.85f,
+        voiceDirection = "Smooth, warm, deeply soothing Urdu male documentary voice (Jaleel) with gentle calm cadence and crystal-clear classical Nastaliq Urdu pronunciation.",
+        ttsPitch = 0.84f,
+        ttsSpeechRate = 0.86f,
         isMale = true,
-        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-pk-x-cfn", "ur-in-x-urm", "ur-pk-x-urd", "ur-pk", "ur-in", "ur-"),
-        auditionSample = "السلام علیکم، میں جلیل ہوں۔ تاریخ کے ان مستند ابواب کو ایک پُرسکون، شائستہ اور صاف اردو آواز میں سنیے۔"
+        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-pk-x-urd", "ur-pk-x-ure", "ur-pk-x-urc", "ur-in-x-urm", "ur-in-x-urd", "ur-pk", "ur-in", "ur-"),
+        auditionSample = "السلام علیکم، میں جلیل ہوں۔ تاریخ کے ان مستند ابواب کو ایک پُرسکون، شائستہ اور صاف مردانہ اردو آواز میں سنیے۔"
+    ),
+    URDU_MALE_JALEEL_DEEP(
+        displayName = "Jaleel Male — Deep Baritone (اردو)",
+        languageTag = "ur-PK",
+        languageName = "Urdu",
+        voiceDirection = "Rich, authoritative, unmistakable deep male baritone Urdu voice (Jaleel Male) tailored for grand historical documentaries with flawless classical Urdu diction and natural pauses.",
+        ttsPitch = 0.76f,
+        ttsSpeechRate = 0.84f,
+        isMale = true,
+        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-pk-x-urd", "ur-pk-x-ure", "ur-in-x-urm", "ur-in-x-urd", "ur-pk", "ur-in", "ur-"),
+        auditionSample = "خوش آمدید، میں جلیل ہوں۔ آئیے مستند تاریخی شواہد اور فصیح اردو بیان کے ساتھ گزشتہ صدیوں کی عظیم داستان کا مطالعہ کریں۔"
     ),
     URDU_NARRATION(
         displayName = "Urdu Broadcast Male (اردو)",
         languageTag = "ur-PK",
         languageName = "Urdu",
-        voiceDirection = "Refined literary Urdu documentary storytelling with accurate classical pronunciation.",
-        ttsPitch = 0.92f,
+        voiceDirection = "Refined literary male Urdu documentary storytelling with accurate classical pronunciation.",
+        ttsPitch = 0.86f,
         ttsSpeechRate = 0.88f,
         isMale = true,
-        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-pk-x-urd", "ur-in", "ur-"),
+        preferredVoiceTokens = listOf("ur-pk-x-urm", "ur-pk-x-urd", "ur-in-x-urm", "ur-in-x-urd", "ur-pk", "ur-in", "ur-"),
         auditionSample = "تاریخ کے مستند اوراق ہمیں گزشتہ صدیوں کی تہذیب اور علمی ورثے سے روشناس کراتے ہیں۔"
     ),
 
@@ -340,6 +351,10 @@ enum class NarrationPreset(
         preferredVoiceTokens = listOf("ar-xa-x-ard", "ar-xa-x-arc", "ar-"),
         auditionSample = "في صفحات التاريخ الموثّق، تبقى المعرفة والعمران شاهداً حياً على حضارة الإنسان."
     );
+
+    fun isUrdu(): Boolean = languageTag.startsWith("ur", ignoreCase = true)
+
+    fun isJaleelUrdu(): Boolean = this == URDU_SOOTHING_JALEEL || this == URDU_MALE_JALEEL_DEEP
 
     /**
      * Realistic documentary speaking speed in words per second calibrated to this voice's speech rate
@@ -627,9 +642,40 @@ enum class CameraMotion(val displayName: String) {
 
     companion object {
         fun fromRaw(raw: String, fallbackIndex: Int = 0): CameraMotion {
-            val token = if ("|" in raw) raw.substringAfter("|").trim().uppercase() else raw.trim().uppercase()
+            val parts = raw.split("|")
+            val token = when {
+                parts.size >= 2 -> parts[1].trim().uppercase()
+                else -> raw.trim().uppercase()
+            }
             return entries.firstOrNull { it.name == token }
                 ?: entries[fallbackIndex.coerceAtLeast(0) % entries.size]
+        }
+    }
+}
+
+enum class EditingEffect(
+    val displayName: String,
+    val shortName: String,
+    val description: String
+) {
+    NONE("Clean Cinema", "Clean", "Pure master image with subtle natural depth"),
+    CINEMA_BARS("2.39:1 Letterbox", "Letterbox", "Widescreen theatrical anamorphic letterbox bars"),
+    FILM_GRAIN("35mm Film Grain", "35mm Grain", "Organic archival celluloid grain & soft warm halation"),
+    GOLDEN_GLOW("Golden Light Leak", "Light Leak", "Warm directional amber sun-flare glow along edges"),
+    DEEP_VIGNETTE("Dramatic Vignette", "Vignette", "Theatrical corner spotlight darkening"),
+    DREAMY_BLOOM("Soft Glow Bloom", "Soft Bloom", "Luminous atmospheric cinema highlight lift"),
+    ARCHIVAL_FRAME("Archival Matte", "Archival", "Curated vintage matte border & subtle dust flecks"),
+    HOLO_GRID("Futuristic HUD", "HUD Scan", "Precision modern telemetry reticle & cyan scanlines");
+
+    companion object {
+        fun fromRaw(raw: String): EditingEffect {
+            val parts = raw.split("|")
+            val token = when {
+                parts.size >= 3 -> parts[2].trim().uppercase()
+                parts.size == 1 -> raw.trim().uppercase()
+                else -> ""
+            }
+            return entries.firstOrNull { it.name == token } ?: NONE
         }
     }
 }
@@ -664,9 +710,17 @@ data class DocumentaryScene(
     fun visualStyleEnum(): HistoricalVisualStyle = HistoricalVisualStyle.fromRaw(visualStyle)
     fun transitionMode(): TransitionMode = TransitionMode.fromRaw(transitionStyle)
     fun cameraMotion(): CameraMotion = CameraMotion.fromRaw(transitionStyle, orderIndex)
+    fun editingEffect(): EditingEffect = EditingEffect.fromRaw(transitionStyle)
 
     companion object {
-        fun encodeTransitionAndMotion(transition: TransitionMode, motion: CameraMotion): String =
+        fun encodeTransitionAndMotion(
+            transition: TransitionMode,
+            motion: CameraMotion,
+            effect: EditingEffect = EditingEffect.NONE
+        ): String = if (effect == EditingEffect.NONE) {
             "${transition.name}|${motion.name}"
+        } else {
+            "${transition.name}|${motion.name}|${effect.name}".take(60)
+        }
     }
 }

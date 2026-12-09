@@ -24,6 +24,7 @@ import com.example.model.DEFAULT_DOCUMENTARY_CHAPTERS
 import com.example.model.DocumentaryCategory
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.EditingEffect
 import com.example.model.HistoricalVisualStyle
 import com.example.model.NarrationPreset
 import com.example.model.OutputFormat
@@ -1206,6 +1207,218 @@ class DocumentaryStudioViewModel(
         }
     }
 
+    /**
+     * One-tap Gemini shortcut: generates unique script-grounded Gemini artwork for every scene
+     * in a single chapter and automatically applies it to that chapter's scenes in the background.
+     */
+    fun generateAndApplyGeminiImageForChapter(
+        context: Context,
+        chapterTitle: String,
+        modelOption: GeminiImageModelOption = GeminiAccountPrefs.getPreferredImageModel(context),
+        outputFormat: OutputFormat? = null
+    ) {
+        val project = activeProject.value ?: return
+        val targetScenes = activeScenes.value.filter { it.chapterTitle.equals(chapterTitle, ignoreCase = true) }
+        if (targetScenes.isEmpty()) {
+            BackgroundProductionManager.postBanner("No scenes found for chapter \"$chapterTitle\".")
+            return
+        }
+        val appContext = context.applicationContext
+        val effectiveFormat = outputFormat ?: project.outputFormatEnum()
+        val personalKey = GeminiAccountPrefs.getPersonalApiKey(appContext).takeIf { it.isNotBlank() }
+
+        BackgroundProductionManager.launchGeminiImageTask(
+            context = appContext,
+            title = "Gemini Chapter: ${chapterTitle.take(28)}"
+        ) {
+            BackgroundProductionManager.updateGeminiImageState {
+                it.copy(
+                    batchRunning = true,
+                    batchProgress = 0.06f,
+                    statusText = "Creating Gemini visuals for \"$chapterTitle\" (${targetScenes.size} scenes)...",
+                    errorMessage = null
+                )
+            }
+            var completed = 0
+            try {
+                targetScenes.forEachIndexed { idx, scene ->
+                    if (idx > 0) delay(700L)
+                    _busySceneIds.update { it + scene.id }
+                    _sceneErrors.update { it - scene.id }
+                    val frac = ((idx + 0.25f) / targetScenes.size.coerceAtLeast(1).toFloat()).coerceIn(0.08f, 0.94f)
+                    val msg = "Chapter \"${chapterTitle.take(22)}\" (${idx + 1}/${targetScenes.size}): ${scene.sceneTitle}..."
+                    BackgroundProductionManager.updateGeminiImageState {
+                        it.copy(batchProgress = frac, statusText = msg)
+                    }
+                    BackgroundProductionManager.updateNotification(appContext, "Gemini Chapter Art", msg, frac)
+                    try {
+                        val scriptPrompt = buildScriptGroundedChapterPrompt(project, scene)
+                        val path = aiService.generateManualGeminiImage(
+                            context = appContext,
+                            docId = project.id,
+                            prompt = scriptPrompt,
+                            style = scene.visualStyleEnum(),
+                            outputFormat = effectiveFormat,
+                            modelOption = modelOption,
+                            personalApiKey = personalKey
+                        )
+                        repository.updateScene(
+                            docId = project.id,
+                            sceneId = scene.id,
+                            updates = mapOf(
+                                "localImagePath" to path.take(500),
+                                "reconstructionLabeled" to true
+                            )
+                        )
+                        completed++
+                        BackgroundProductionManager.updateGeminiImageState {
+                            it.copy(lastGeneratedImagePath = path, lastGeneratedPrompt = scriptPrompt)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Chapter Gemini image failed for ${scene.sceneTitle}", e)
+                        val detailed = aiService.formatDetailedAiError(e, "Chapter ${chapterTitle.take(24)}")
+                        _sceneErrors.update { it + (scene.id to detailed) }
+                        BackgroundProductionManager.updateGeminiImageState { it.copy(errorMessage = detailed) }
+                    } finally {
+                        _busySceneIds.update { it - scene.id }
+                    }
+                }
+                BackgroundProductionManager.updateGeminiImageState {
+                    it.copy(
+                        batchRunning = false,
+                        batchProgress = 1f,
+                        statusText = "Applied Gemini images to $completed/${targetScenes.size} scenes in \"$chapterTitle\"."
+                    )
+                }
+                BackgroundProductionManager.postBanner("Applied Gemini visuals to \"$chapterTitle\" ($completed/${targetScenes.size}).")
+            } catch (e: CancellationException) {
+                BackgroundProductionManager.updateGeminiImageState { it.copy(batchRunning = false) }
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Master one-tap Gemini shortcut: generates unique script-grounded Gemini visuals for EVERY
+     * chapter in the documentary in chronological order and applies them automatically in the background.
+     */
+    fun generateAndApplyGeminiImagesForAllChapters(
+        context: Context,
+        modelOption: GeminiImageModelOption = GeminiAccountPrefs.getPreferredImageModel(context),
+        outputFormat: OutputFormat? = null,
+        onlyMissing: Boolean = false
+    ) {
+        val project = activeProject.value ?: return
+        val allScenes = activeScenes.value
+        val targets = if (onlyMissing) {
+            allScenes.filter { it.localImagePath.isBlank() || !File(it.localImagePath).exists() }
+        } else {
+            allScenes
+        }
+        if (targets.isEmpty()) {
+            BackgroundProductionManager.postBanner("All chapters already have Gemini artwork applied.")
+            return
+        }
+        val appContext = context.applicationContext
+        val effectiveFormat = outputFormat ?: project.outputFormatEnum()
+        val personalKey = GeminiAccountPrefs.getPersonalApiKey(appContext).takeIf { it.isNotBlank() }
+        val chapterCount = targets.map { it.chapterTitle }.distinct().size
+
+        BackgroundProductionManager.launchGeminiImageTask(
+            context = appContext,
+            title = "Gemini All Chapters ($chapterCount)"
+        ) {
+            BackgroundProductionManager.updateGeminiImageState {
+                it.copy(
+                    batchRunning = true,
+                    batchProgress = 0.04f,
+                    statusText = "Generating & applying Gemini images across $chapterCount chapters (${targets.size} scenes)...",
+                    errorMessage = null
+                )
+            }
+            var completed = 0
+            try {
+                targets.forEachIndexed { idx, scene ->
+                    if (idx > 0) delay(700L)
+                    _busySceneIds.update { it + scene.id }
+                    _sceneErrors.update { it - scene.id }
+                    val frac = ((idx + 0.2f) / targets.size.coerceAtLeast(1).toFloat()).coerceIn(0.05f, 0.96f)
+                    val msg = "Ch. ${scene.chapterTitle.take(20)} • Frame ${idx + 1}/${targets.size}: ${scene.sceneTitle}..."
+                    BackgroundProductionManager.updateGeminiImageState {
+                        it.copy(batchProgress = frac, statusText = msg)
+                    }
+                    BackgroundProductionManager.updateNotification(appContext, "Gemini All Chapters", msg, frac)
+                    try {
+                        val scriptPrompt = buildScriptGroundedChapterPrompt(project, scene)
+                        val path = aiService.generateManualGeminiImage(
+                            context = appContext,
+                            docId = project.id,
+                            prompt = scriptPrompt,
+                            style = scene.visualStyleEnum(),
+                            outputFormat = effectiveFormat,
+                            modelOption = modelOption,
+                            personalApiKey = personalKey
+                        )
+                        repository.updateScene(
+                            docId = project.id,
+                            sceneId = scene.id,
+                            updates = mapOf(
+                                "localImagePath" to path.take(500),
+                                "reconstructionLabeled" to true
+                            )
+                        )
+                        completed++
+                        BackgroundProductionManager.updateGeminiImageState {
+                            it.copy(lastGeneratedImagePath = path, lastGeneratedPrompt = scriptPrompt)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "All-chapter Gemini shortcut failed for frame ${scene.orderIndex + 1}", e)
+                        val detailed = aiService.formatDetailedAiError(e, "Frame ${scene.orderIndex + 1}")
+                        _sceneErrors.update { it + (scene.id to detailed) }
+                        BackgroundProductionManager.updateGeminiImageState { it.copy(errorMessage = detailed) }
+                    } finally {
+                        _busySceneIds.update { it - scene.id }
+                    }
+                }
+                BackgroundProductionManager.updateGeminiImageState {
+                    it.copy(
+                        batchRunning = false,
+                        batchProgress = 1f,
+                        statusText = "Gemini created & applied artwork for $completed/${targets.size} chapter scenes."
+                    )
+                }
+                BackgroundProductionManager.postBanner("Applied Gemini images to $completed/${targets.size} scenes across $chapterCount chapters.")
+            } catch (e: CancellationException) {
+                BackgroundProductionManager.updateGeminiImageState { it.copy(batchRunning = false) }
+                throw e
+            }
+        }
+    }
+
+    private fun buildScriptGroundedChapterPrompt(project: DocumentaryProject, scene: DocumentaryScene): String {
+        val baseVisual = scene.visualPrompt.trim()
+        val scriptBeat = scene.narrationText.trim().take(280)
+        val period = project.historicalPeriod.ifBlank { scene.dateLabel }
+        val location = scene.locationLabel.ifBlank { project.topic }
+        return buildString {
+            append("Documentary chapter: ${scene.chapterTitle}. Scene: ${scene.sceneTitle}. ")
+            if (baseVisual.isNotBlank()) {
+                append(baseVisual)
+                append(". ")
+            }
+            if (scriptBeat.isNotBlank()) {
+                append("Grounded strictly in script narration: \"$scriptBeat\". ")
+            }
+            if (period.isNotBlank()) append("Era: $period. ")
+            if (location.isNotBlank()) append("Setting: $location. ")
+            append("Distinct cinematic framing, rich authentic lighting, zero embedded text or watermarks.")
+        }.take(1200)
+    }
+
     fun cancelGeminiImageTask(context: Context) {
         BackgroundProductionManager.cancelGeminiImageTask(context)
     }
@@ -1227,14 +1440,44 @@ class DocumentaryStudioViewModel(
         transition: TransitionMode,
         motion: CameraMotion
     ) {
+        updateSceneTransitionMotionAndEffect(scene, transition, motion, scene.editingEffect())
+    }
+
+    fun updateSceneTransitionMotionAndEffect(
+        scene: DocumentaryScene,
+        transition: TransitionMode,
+        motion: CameraMotion,
+        effect: EditingEffect
+    ) {
         val project = activeProject.value ?: return
-        val encoded = DocumentaryScene.encodeTransitionAndMotion(transition, motion)
+        val encoded = DocumentaryScene.encodeTransitionAndMotion(transition, motion, effect)
         viewModelScope.launch {
             repository.updateScene(
                 docId = project.id,
                 sceneId = scene.id,
                 updates = mapOf("transitionStyle" to encoded)
             )
+        }
+    }
+
+    fun applyEditingEffectToAllScenes(effect: EditingEffect) {
+        val project = activeProject.value ?: return
+        val scenes = activeScenes.value
+        if (scenes.isEmpty()) return
+        viewModelScope.launch {
+            scenes.forEach { scene ->
+                val encoded = DocumentaryScene.encodeTransitionAndMotion(
+                    scene.transitionMode(),
+                    scene.cameraMotion(),
+                    effect
+                )
+                repository.updateScene(
+                    docId = project.id,
+                    sceneId = scene.id,
+                    updates = mapOf("transitionStyle" to encoded)
+                )
+            }
+            BackgroundProductionManager.postBanner("Applied ${effect.displayName} effect across all ${scenes.size} scenes.")
         }
     }
 
@@ -1256,7 +1499,11 @@ class DocumentaryStudioViewModel(
         if (scenes.isEmpty()) return
         viewModelScope.launch {
             scenes.forEach { scene ->
-                val encoded = DocumentaryScene.encodeTransitionAndMotion(transition, scene.cameraMotion())
+                val encoded = DocumentaryScene.encodeTransitionAndMotion(
+                    transition,
+                    scene.cameraMotion(),
+                    scene.editingEffect()
+                )
                 repository.updateScene(
                     docId = project.id,
                     sceneId = scene.id,

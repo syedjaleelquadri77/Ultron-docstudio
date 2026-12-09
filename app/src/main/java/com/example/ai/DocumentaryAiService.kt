@@ -7,6 +7,7 @@ import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import com.example.firebase.AppCheckDiagnostics
+import com.example.firebase.ensureAppCheckTokenReady
 import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryCategory
@@ -111,21 +112,28 @@ data class StoryboardPlan(
     val targetWordsPerFrame: Int
 )
 
-class DocumentaryAiService {
+class DocumentaryAiService(
+    private val appContext: Context? = null
+) {
+
+    private fun resolvePersonalApiKey(contextOverride: Context? = null): String? {
+        val ctx = contextOverride ?: appContext ?: return null
+        return GeminiAccountPrefs.getPersonalApiKey(ctx).takeIf { it.isNotBlank() }
+    }
+
+    private val systemIntegrityText = """
+        You are ULTRON AI Documentary Production Studio, an authoritative historical, scientific, and investigative documentary showrunner, storyboard director, and fact-checker.
+        STRICT EDITORIAL & HISTORICAL INTEGRITY RULES:
+        1. Never invent historical events, quotations, dates, archival documents, or scholarly sources.
+        2. Clearly distinguish established historical consensus from disputed, uncertain, or legendary accounts.
+        3. Every factual claim must trace to real, reputable historical scholarship, primary chronicles, or user-provided sources.
+        4. Visual prompts depicting historical scenes must specify period-accurate architecture, clothing, lighting, camera shot type, and environments, and clearly mark dramatizations or reconstructions so they are never mislabeled as authentic historical photographs.
+        5. NEVER repeat the same visual composition, subject, or framing across two storyboard frames — every frame must depict a unique concrete visual anchor tied to its exact script lines.
+        6. Respect the requested narration language and include accurate pronunciation guidance for historical names and places.
+    """.trimIndent()
 
     private val systemIntegrityInstruction = content {
-        text(
-            """
-            You are ULTRON AI Documentary Production Studio, an authoritative historical, scientific, and investigative documentary showrunner, storyboard director, and fact-checker.
-            STRICT EDITORIAL & HISTORICAL INTEGRITY RULES:
-            1. Never invent historical events, quotations, dates, archival documents, or scholarly sources.
-            2. Clearly distinguish established historical consensus from disputed, uncertain, or legendary accounts.
-            3. Every factual claim must trace to real, reputable historical scholarship, primary chronicles, or user-provided sources.
-            4. Visual prompts depicting historical scenes must specify period-accurate architecture, clothing, lighting, camera shot type, and environments, and clearly mark dramatizations or reconstructions so they are never mislabeled as authentic historical photographs.
-            5. NEVER repeat the same visual composition, subject, or framing across two storyboard frames — every frame must depict a unique concrete visual anchor tied to its exact script lines.
-            6. Respect the requested narration language and include accurate pronunciation guidance for historical names and places.
-            """.trimIndent()
-        )
+        text(systemIntegrityText)
     }
 
     // --- STRUCTURED SCHEMAS ---
@@ -355,7 +363,8 @@ class DocumentaryAiService {
 
     private fun createImageModel(
         format: OutputFormat,
-        modelOption: GeminiImageModelOption = GeminiImageModelOption.NANO_BANANA_2_1
+        modelOption: GeminiImageModelOption = GeminiImageModelOption.NANO_BANANA_2_1,
+        minimalBaseline: Boolean = false
     ): GenerativeModel {
         val ratio = when (format) {
             OutputFormat.YOUTUBE_16_9 -> AspectRatio.LANDSCAPE_16x9
@@ -366,10 +375,12 @@ class DocumentaryAiService {
             modelName = modelOption.modelId,
             generationConfig = generationConfig {
                 responseModalities = listOf(ResponseModality.IMAGE)
-                imageConfig = ImageConfig.builder()
-                    .setAspectRatio(ratio)
-                    .setImageSize(ImageSize.SIZE_1K)
-                    .build()
+                if (!minimalBaseline) {
+                    imageConfig = ImageConfig.builder()
+                        .setAspectRatio(ratio)
+                        .setImageSize(ImageSize.SIZE_1K)
+                        .build()
+                }
             }
         )
     }
@@ -404,6 +415,15 @@ class DocumentaryAiService {
     }
 
     fun formatDetailedAiError(e: Throwable, stageLabel: String): String {
+        if (e is PersonalGeminiClient.QuotaLimitZeroException) {
+            return "$stageLabel failed: ${e.message}"
+        }
+        if (PersonalGeminiClient.isQuotaLimitZeroMessage(e.message)) {
+            return "$stageLabel failed: ${PersonalGeminiClient.formatCleanQuotaError(e.message)}"
+        }
+        if (PersonalGeminiClient.isAppCheckError(e)) {
+            return "$stageLabel failed: Firebase App Check token was rejected on this device (${AppCheckDiagnostics.providerMode}). Tap \"Connect Gemini Key\" below to link your Google AI Studio key."
+        }
         val chain = generateSequence(e) { it.cause }.toList()
         val root = chain.lastOrNull() ?: e
         val topMsg = e.localizedMessage?.trim().orEmpty()
@@ -431,6 +451,44 @@ class DocumentaryAiService {
     }
 
     private suspend fun streamJsonObjectWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        promptContent: Content,
+        personalPromptText: String? = null,
+        personalSchemaContract: String? = null,
+        contextOverride: Context? = null
+    ): JSONObject {
+        // 0. If the user explicitly connected their personal Google Gemini API key, route directly
+        val personalKey = resolvePersonalApiKey(contextOverride)
+        if (!personalKey.isNullOrBlank() && !personalPromptText.isNullOrBlank() && !personalSchemaContract.isNullOrBlank()) {
+            return PersonalGeminiClient.generateJsonObject(
+                apiKey = personalKey,
+                promptText = personalPromptText,
+                systemInstruction = systemIntegrityText,
+                schemaContract = personalSchemaContract
+            )
+        }
+
+        // Warm up App Check token before calling Firebase AI Logic to avoid cold-start invalid tokens
+        ensureAppCheckTokenReady(forceRefresh = false)
+
+        return try {
+            executeFirebaseJsonAttempts(primary, fallback, promptContent)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (PersonalGeminiClient.isAppCheckError(e)) {
+                Log.w(TAG, "App Check rejected initial call; forcing token refresh and retrying once...", e)
+                val (refreshed, _) = ensureAppCheckTokenReady(forceRefresh = true)
+                if (refreshed) {
+                    return executeFirebaseJsonAttempts(primary, fallback, promptContent)
+                }
+            }
+            throw e
+        }
+    }
+
+    private suspend fun executeFirebaseJsonAttempts(
         primary: GenerativeModel,
         fallback: GenerativeModel,
         promptContent: Content
@@ -544,7 +602,56 @@ class DocumentaryAiService {
             userSources = userSources,
             attachments = attachments
         )
-        val json = streamJsonObjectWithFallback(primaryResearchModel, fallbackResearchModel, prompt)
+        val researchTextPrompt = buildString {
+            val sourcesBlock = if (userSources.isNotEmpty()) {
+                "\nUser-provided historical sources:\n" + userSources.joinToString("\n") { "- $it" }
+            } else ""
+            val transcriptBlock = if (userTranscript.isNotBlank()) {
+                "\nUser-provided transcript / research notes:\n${userTranscript.take(8000)}"
+            } else ""
+            append(
+                """
+                Conduct rigorous documentary research and fact-checking for the following production:
+                - Topic: $topic
+                - Documentary Category: ${category.displayName} (${category.editorialStyle})
+                - Narration Language Target: ${narrationPreset.languageName} (${narrationPreset.displayName})
+                $sourcesBlock
+                $transcriptBlock
+
+                Instructions:
+                1. Synthesize reliable historical/scientific facts in chronological sequence.
+                2. Cross-check dates, figures, and places; never fabricate events, quotations, or citations.
+                3. Explicitly separate established consensus facts from disputed accounts or historiographical debates.
+                4. Provide a pronunciation guide for key historical names, dynasties, or terms.
+                5. Include real bibliographic sources and a chronological timeline for map/timeline graphics.
+                """.trimIndent()
+            )
+            attachments.take(4).forEach { att ->
+                if (!att.extractedText.isNullOrBlank()) {
+                    append("\n\nAttached document (${att.name}):\n${att.extractedText.take(3500)}")
+                }
+            }
+        }
+        val json = streamJsonObjectWithFallback(
+            primary = primaryResearchModel,
+            fallback = fallbackResearchModel,
+            promptContent = prompt,
+            personalPromptText = researchTextPrompt,
+            personalSchemaContract = """
+                {
+                  "title": "string",
+                  "logline": "string",
+                  "historicalPeriod": "string",
+                  "researchSummary": "string",
+                  "establishedFacts": ["string"],
+                  "disputedAccounts": ["string"],
+                  "pronunciationGuide": ["string"],
+                  "sources": [{"title": "string", "authorOrOrigin": "string", "year": "string", "reliability": "string"}],
+                  "timelineEvents": [{"dateLabel": "string", "title": "string", "location": "string", "summary": "string"}]
+                }
+            """.trimIndent(),
+            contextOverride = context
+        )
         val sources = parseSourcesArray(json.optJSONArray("sources"))
         val timeline = parseTimelineArray(json.optJSONArray("timelineEvents"))
         ResearchResult(
@@ -736,39 +843,79 @@ class DocumentaryAiService {
                     usedAnchors.takeLast(18).joinToString("\n") { "- $it" }
             } else ""
 
-            val prompt = content {
-                text(
-                    """
-                    Create batch ${batchIdx + 1} of $totalBatches for a full-length, broadcast-grade ${targetDurationMinutes}-minute documentary storyboard strictly following the topic, research, and script segment below.
-                    - Documentary Title: $title
-                    - Topic: $topic
-                    - Historical Period: $historicalPeriod
-                    - Category Template: ${category.displayName} — ${category.editorialStyle}
-                    - Output Format: ${outputFormat.displayName} (${outputFormat.ratioLabel})
-                    - Target Full Documentary Runtime: $targetDurationMinutes minutes (~$targetTotalSeconds seconds total across $totalFrames frames)
-                    - Exact number of scenes to output in this batch: $countForBatch (frames ${startFrame + 1} through ${startFrame + countForBatch} of $totalFrames)
-                    - Chapters covered in this batch: ${batchChapters.joinToString(" | ")}
-                    - Narration Language: Write `narrationText` and `subtitleCue` strictly in ${narrationPreset.languageName} (${narrationPreset.voiceDirection}).
-                    - Verified Sources: ${verifiedSourcesSummary.ifBlank { "Cite reputable primary/academic sources only." }}
-                    ${if (disputedSummary.isNotBlank()) "- Disputed Accounts: $disputedSummary" else ""}
-                    $usedBlock
+            val urduMasteryDirective = if (narrationPreset.isUrdu()) {
+                """
+                - MAXIMUM-PROFICIENCY URDU LANGUAGE STANDARD (MANDATORY):
+                  Write `narrationText` and `subtitleCue` in pure, fluent, broadcast-grade Nastaliq Urdu (فصیح، شستہ اور مستند اردو) worthy of BBC Urdu / historical television documentaries.
+                  Use exact Urdu grammar & gender/number agreement (تذکیر و تانیث), natural Urdu SOV word order, authentic high-frequency & classical Urdu vocabulary, pure Urdu Nastaliq letters (ک، ی، ے، ہ — NEVER raw Arabic ك or ي), and proper Urdu punctuation (۔ full stop, ، comma, ؟ question mark).
+                  Transliterate foreign proper nouns cleanly into Urdu script and keep each sentence smooth (12–22 words) for eloquent male baritone narration (Jaleel).
+                """.trimIndent()
+            } else ""
 
-                    RESEARCH & SCRIPT SEGMENT FOR THIS BATCH (cover chronologically with deep historical detail):
-                    ${segmentText.take(6500)}
+            val batchPromptText = """
+                Create batch ${batchIdx + 1} of $totalBatches for a full-length, broadcast-grade ${targetDurationMinutes}-minute documentary storyboard strictly following the topic, research, and script segment below.
+                - Documentary Title: $title
+                - Topic: $topic
+                - Historical Period: $historicalPeriod
+                - Category Template: ${category.displayName} — ${category.editorialStyle}
+                - Output Format: ${outputFormat.displayName} (${outputFormat.ratioLabel})
+                - Target Full Documentary Runtime: $targetDurationMinutes minutes (~$targetTotalSeconds seconds total across $totalFrames frames)
+                - Exact number of scenes to output in this batch: $countForBatch (frames ${startFrame + 1} through ${startFrame + countForBatch} of $totalFrames)
+                - Chapters covered in this batch: ${batchChapters.joinToString(" | ")}
+                - Narration Language: Write `narrationText` and `subtitleCue` strictly in ${narrationPreset.languageName} (${narrationPreset.voiceDirection}).
+                $urduMasteryDirective
+                - Verified Sources: ${verifiedSourcesSummary.ifBlank { "Cite reputable primary/academic sources only." }}
+                ${if (disputedSummary.isNotBlank()) "- Disputed Accounts: $disputedSummary" else ""}
+                $usedBlock
 
-                    STRICT FULL-LENGTH RUNTIME, DEPTH & ANTI-REPETITION RULES:
-                    1. Return EXACTLY $countForBatch scenes in `scenes`.
-                    2. FULL-LENGTH SCRIPT DEPTH (CRITICAL): Write substantial, deeply informative, multi-sentence broadcast narration in `narrationText` of approximately $targetWordsPerFrame words per scene (minimum ${(targetWordsPerFrame * 0.75f).toInt()} words) so each scene naturally spans ~$targetSecPerFrame seconds of calm documentary voiceover. NEVER write just one short sentence per scene.
-                    3. Set `durationSeconds` realistically around $targetSecPerFrame seconds (between ${(targetSecPerFrame * 0.75f).toInt().coerceAtLeast(8)} and ${(targetSecPerFrame * 1.35f).toInt().coerceAtMost(240)} seconds) to match the full spoken length of `narrationText`.
-                    4. Every single frame MUST depict a 100% UNIQUE visual scene (`uniqueVisualAnchor`), distinct camera angle (`shotType`), distinct lighting (`lightingMood`), and varied `cameraMotion`. NEVER repeat the same location angle, object, or visual prompt twice.
-                    5. Write `visualPrompt` in rich English art direction tailored specifically to that frame's exact script lines, specifying period-accurate clothing, architecture, lens framing, and NO modern objects or overlaid text.
-                    6. $transitionDirective
-                    7. Set `reconstructionLabeled = true` for all AI-generated historical reconstructions or dramatizations.
-                    """.trimIndent()
-                )
-            }
+                RESEARCH & SCRIPT SEGMENT FOR THIS BATCH (cover chronologically with deep historical detail):
+                ${segmentText.take(6500)}
 
-            val json = streamJsonObjectWithFallback(primaryStoryboardModel, fallbackStoryboardModel, prompt)
+                STRICT FULL-LENGTH RUNTIME, DEPTH & ANTI-REPETITION RULES:
+                1. Return EXACTLY $countForBatch scenes in `scenes`.
+                2. FULL-LENGTH SCRIPT DEPTH (CRITICAL): Write substantial, deeply informative, multi-sentence broadcast narration in `narrationText` of approximately $targetWordsPerFrame words per scene (minimum ${(targetWordsPerFrame * 0.75f).toInt()} words) so each scene naturally spans ~$targetSecPerFrame seconds of calm documentary voiceover. NEVER write just one short sentence per scene.
+                3. Set `durationSeconds` realistically around $targetSecPerFrame seconds (between ${(targetSecPerFrame * 0.75f).toInt().coerceAtLeast(8)} and ${(targetSecPerFrame * 1.35f).toInt().coerceAtMost(240)} seconds) to match the full spoken length of `narrationText`.
+                4. Every single frame MUST depict a 100% UNIQUE visual scene (`uniqueVisualAnchor`), distinct camera angle (`shotType`), distinct lighting (`lightingMood`), and varied `cameraMotion`. NEVER repeat the same location angle, object, or visual prompt twice.
+                5. Write `visualPrompt` in rich English art direction tailored specifically to that frame's exact script lines, specifying period-accurate clothing, architecture, lens framing, and NO modern objects or overlaid text.
+                6. $transitionDirective
+                7. Set `reconstructionLabeled = true` for all AI-generated historical reconstructions or dramatizations.
+            """.trimIndent()
+            val prompt = content { text(batchPromptText) }
+
+            val json = streamJsonObjectWithFallback(
+                primary = primaryStoryboardModel,
+                fallback = fallbackStoryboardModel,
+                promptContent = prompt,
+                personalPromptText = batchPromptText,
+                personalSchemaContract = """
+                    {
+                      "scenes": [
+                        {
+                          "chapterTitle": "string",
+                          "sceneTitle": "string",
+                          "visualStyle": "HISTORICAL_CITY_RECONSTRUCTION|ANCIENT_ARCHITECTURE|HISTORICAL_LANDSCAPE|PERIOD_APPROPRIATE_CLOTHING|HISTORICAL_MAP|ANIMATED_GEOGRAPHICAL_MAP|TIMELINE_ANIMATION|MANUSCRIPT_STYLE_GRAPHIC|MUSEUM_STYLE_PRESENTATION|CINEMATIC_ENVIRONMENTAL_SHOT",
+                          "shotType": "EXTREME_WIDE_ESTABLISHING|MEDIUM_NARRATIVE|CLOSE_UP_ARTIFACT|OVERHEAD_MAP|MANUSCRIPT_DETAIL|ARCHITECTURAL_INTERIOR|DRAMATIC_SILHOUETTE|TIMELINE_GRAPHIC",
+                          "lightingMood": "string",
+                          "uniqueVisualAnchor": "string",
+                          "narrationText": "string",
+                          "visualPrompt": "string",
+                          "durationSeconds": 30,
+                          "reconstructionLabeled": true,
+                          "factStatus": "ESTABLISHED|DISPUTED|RECONSTRUCTION",
+                          "dateLabel": "string",
+                          "locationLabel": "string",
+                          "keyFigures": "string",
+                          "subtitleCue": "string",
+                          "soundCue": "string",
+                          "transitionStyle": "CROSSFADE|DIP_TO_BLACK|KEN_BURNS_PUSH|MAP_WIPE|IRIS_DISSOLVE",
+                          "cameraMotion": "ZOOM_IN|ZOOM_OUT|PAN_LEFT|PAN_RIGHT|DRIFT_UP|STATIC_FOCUS",
+                          "citationRef": "string",
+                          "disputedNote": "string"
+                        }
+                      ]
+                    }
+                """.trimIndent()
+            )
             val arr = json.optJSONArray("scenes") ?: JSONArray()
             require(arr.length() > 0) { "Storyboard batch ${batchIdx + 1} contained no scenes." }
 
@@ -830,8 +977,15 @@ class DocumentaryAiService {
             append(" Strict historical authenticity: period-accurate clothing, architecture, and materials only. No modern artifacts, no text overlays, no watermarks, no split-screen collages.")
         }
 
-        val imageModel = createImageModel(outputFormat)
-        val bitmap: Bitmap = generateBitmapWithSingleTransientRetry(imageModel, fullPrompt, sceneIndex)
+        val preferredModel = GeminiAccountPrefs.getPreferredImageModel(context)
+        val bitmap: Bitmap = generateImageBitmapResilient(
+            context = context,
+            prompt = fullPrompt,
+            outputFormat = outputFormat,
+            preferredModel = preferredModel,
+            sceneIndex = sceneIndex,
+            personalApiKeyOverride = null
+        )
 
         val dir = File(context.filesDir, "documentaries/$docId")
         if (!dir.exists()) dir.mkdirs()
@@ -845,13 +999,123 @@ class DocumentaryAiService {
         file.absolutePath
     }
 
+    /**
+     * Unified resilient image generation pipeline:
+     * 1. If a personal Google AI Studio key is connected, tries all supported Gemini image models
+     *    (`preferred` -> `gemini-3.1-flash-lite-image` -> `gemini-nano-banana-2.1` -> `gemini-3-pro-image`).
+     * 2. If the personal key hits Free Tier quota (`limit: 0` / HTTP 429) or isn't set, automatically
+     *    fails over to Firebase AI Logic across the same supported Gemini image models (with baseline fallback
+     *    and App Check token warmup/refresh).
+     * 3. Never returns fake/mock drawings — surfaces a concise, actionable error if all real engines fail.
+     */
+    private suspend fun generateImageBitmapResilient(
+        context: Context,
+        prompt: String,
+        outputFormat: OutputFormat,
+        preferredModel: GeminiImageModelOption,
+        sceneIndex: Int,
+        personalApiKeyOverride: String?
+    ): Bitmap {
+        val candidateModels = preferredModel.fallbackOrder()
+        val effectiveKey = personalApiKeyOverride?.takeIf { it.isNotBlank() } ?: resolvePersonalApiKey(context)
+        var personalQuotaError: Exception? = null
+
+        if (!effectiveKey.isNullOrBlank()) {
+            try {
+                return PersonalGeminiClient.generateImageBitmap(
+                    apiKey = effectiveKey.trim(),
+                    modelId = preferredModel.modelId,
+                    prompt = prompt,
+                    outputFormat = outputFormat,
+                    candidateModelIds = candidateModels.map { it.modelId }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (PersonalGeminiClient.isQuotaOrBillingError(e)) {
+                    personalQuotaError = e
+                    Log.w(
+                        TAG,
+                        "Connected personal Gemini key hit quota/429 on image models; automatically failing over to Firebase AI Logic...",
+                        e
+                    )
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        // Firebase AI Logic path (primary when no personal key, or automatic failover when personal key has Free Tier limit: 0)
+        ensureAppCheckTokenReady(forceRefresh = false)
+        var lastFirebaseError: Exception? = null
+        var retriedAppCheck = false
+
+        for (modelOption in candidateModels) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val imageModel = createImageModel(outputFormat, modelOption, minimalBaseline = false)
+                return generateBitmapWithSingleTransientRetry(imageModel, prompt, sceneIndex)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastFirebaseError = e
+                if (!retriedAppCheck && PersonalGeminiClient.isAppCheckError(e)) {
+                    retriedAppCheck = true
+                    Log.w(TAG, "Firebase AI Logic image call hit App Check error on ${modelOption.modelId}; refreshing token once...", e)
+                    val (refreshed, _) = ensureAppCheckTokenReady(forceRefresh = true)
+                    if (refreshed) {
+                        try {
+                            val retryModel = createImageModel(outputFormat, modelOption, minimalBaseline = false)
+                            return generateBitmapWithSingleTransientRetry(retryModel, prompt, sceneIndex)
+                        } catch (retryErr: CancellationException) {
+                            throw retryErr
+                        } catch (retryErr: Exception) {
+                            lastFirebaseError = retryErr
+                        }
+                    }
+                    // If App Check is still rejected on this build, no need to loop all other Firebase models
+                    if (PersonalGeminiClient.isAppCheckError(lastFirebaseError)) break
+                }
+
+                // If imageConfig/aspectRatio was rejected by a model, try minimal zero-config baseline
+                val errText = causeChainText(e)
+                if ("invalid" in errText || "aspect" in errText || "imageconfig" in errText || "400" in errText) {
+                    try {
+                        val baselineModel = createImageModel(outputFormat, modelOption, minimalBaseline = true)
+                        return generateBitmapWithSingleTransientRetry(baselineModel, prompt, sceneIndex)
+                    } catch (baseErr: CancellationException) {
+                        throw baseErr
+                    } catch (baseErr: Exception) {
+                        lastFirebaseError = baseErr
+                    }
+                }
+                Log.w(TAG, "Firebase AI Logic model ${modelOption.modelId} failed for frame ${sceneIndex + 1}; trying next image model...", e)
+            }
+        }
+
+        if (personalQuotaError != null) {
+            val firebaseReason = when {
+                PersonalGeminiClient.isAppCheckError(lastFirebaseError) ->
+                    "Auto-failover to Firebase AI Logic was blocked by App Check on this device."
+                PersonalGeminiClient.isQuotaOrBillingError(lastFirebaseError) ->
+                    "Firebase AI Logic also reported image quota/billing limits."
+                else ->
+                    "Auto-failover to Firebase AI Logic failed (${lastFirebaseError?.localizedMessage?.take(120) ?: "unavailable"})."
+            }
+            throw PersonalGeminiClient.QuotaLimitZeroException(
+                "Your connected Google AI Studio key is on the Free Tier (image quota limit: 0). $firebaseReason Enable Pay-As-You-Go billing on Google AI Studio or tap 'Use AI Logic & Retry'."
+            )
+        }
+        throw lastFirebaseError ?: IllegalStateException("Unable to generate image for frame ${sceneIndex + 1}.")
+    }
+
     private suspend fun generateBitmapWithSingleTransientRetry(
         imageModel: GenerativeModel,
         prompt: String,
         sceneIndex: Int
     ): Bitmap {
         var lastException: Exception? = null
-        val maxAttempts = 3
+        val maxAttempts = 2
         repeat(maxAttempts) { attempt ->
             try {
                 return withTimeout(IMAGE_TIMEOUT_MS) {
@@ -872,9 +1136,12 @@ class DocumentaryAiService {
                     throw e
                 }
             } catch (e: Exception) {
+                if (PersonalGeminiClient.isQuotaLimitZeroMessage(e.message) || PersonalGeminiClient.isAppCheckError(e)) {
+                    throw e
+                }
                 if (attempt < maxAttempts - 1 && isTransientAiFailure(e)) {
                     lastException = e
-                    val backoffMs = 2200L * (attempt + 1)
+                    val backoffMs = 2000L * (attempt + 1)
                     Log.w(TAG, "Frame ${sceneIndex + 1} hit transient error on attempt ${attempt + 1}; retrying after ${backoffMs}ms", e)
                     delay(backoffMs)
                 } else {
@@ -894,24 +1161,33 @@ class DocumentaryAiService {
         historicalPeriod: String,
         style: HistoricalVisualStyle
     ): String = withContext(Dispatchers.IO) {
-        val promptContent = content {
-            text(
-                """
-                Write ONE concise, vivid English cinematic image-generation prompt (60–110 words) directly illustrating this documentary script segment.
-                - Documentary Topic: $topic
-                - Historical Era: ${historicalPeriod.ifBlank { "Period-accurate historical setting" }}
-                - Chapter: $chapterTitle
-                - Target Visual Style: ${style.displayName} (${style.promptDirective})
-                - Script Segment:
-                ${scriptBeat.take(2000)}
+        val draftPromptText = """
+            Write ONE concise, vivid English cinematic image-generation prompt (60–110 words) directly illustrating this documentary script segment.
+            - Documentary Topic: $topic
+            - Historical Era: ${historicalPeriod.ifBlank { "Period-accurate historical setting" }}
+            - Chapter: $chapterTitle
+            - Target Visual Style: ${style.displayName} (${style.promptDirective})
+            - Script Segment:
+            ${scriptBeat.take(2000)}
 
-                RULES:
-                1. Specify exact camera framing, lighting atmosphere, period-accurate clothing/architecture/props, and focal subject tied to the script.
-                2. Strictly NO text overlays, NO watermarks, NO modern objects, NO split panels.
-                3. Output ONLY the final image prompt text with no preamble or bullet points.
-                """.trimIndent()
+            RULES:
+            1. Specify exact camera framing, lighting atmosphere, period-accurate clothing/architecture/props, and focal subject tied to the script.
+            2. Strictly NO text overlays, NO watermarks, NO modern objects, NO split panels.
+            3. Output ONLY the final image prompt text with no preamble or bullet points.
+        """.trimIndent()
+
+        val personalKey = resolvePersonalApiKey()
+        if (!personalKey.isNullOrBlank()) {
+            return@withContext PersonalGeminiClient.generateText(
+                apiKey = personalKey,
+                promptText = draftPromptText,
+                systemInstruction = systemIntegrityText,
+                maxOutputTokens = 600
             )
         }
+
+        ensureAppCheckTokenReady(forceRefresh = false)
+        val promptContent = content { text(draftPromptText) }
         try {
             withTimeout(45_000L) {
                 val res = primaryPromptDraftModel.generateContent(promptContent)
@@ -921,6 +1197,14 @@ class DocumentaryAiService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (PersonalGeminiClient.isAppCheckError(e)) {
+                val (refreshed, _) = ensureAppCheckTokenReady(forceRefresh = true)
+                if (refreshed) {
+                    val retryRes = fallbackPromptDraftModel.generateContent(promptContent).text?.trim().orEmpty()
+                    if (retryRes.isNotBlank()) return@withContext retryRes
+                }
+                throw e
+            }
             Log.w(TAG, "Primary prompt draft failed; using fallback model", e)
             withTimeout(45_000L) {
                 fallbackPromptDraftModel.generateContent(promptContent).text?.trim().orEmpty()
@@ -953,17 +1237,14 @@ class DocumentaryAiService {
             append(" Strictly period-accurate details, cinema lighting, zero text overlays, zero watermarks.")
         }
 
-        val bitmap = if (!personalApiKey.isNullOrBlank()) {
-            generateBitmapViaPersonalGeminiKey(
-                apiKey = personalApiKey.trim(),
-                modelId = modelOption.modelId,
-                prompt = enrichedPrompt,
-                outputFormat = outputFormat
-            )
-        } else {
-            val imageModel = createImageModel(outputFormat, modelOption)
-            generateBitmapWithSingleTransientRetry(imageModel, enrichedPrompt, sceneIndex = 0)
-        }
+        val bitmap = generateImageBitmapResilient(
+            context = context,
+            prompt = enrichedPrompt,
+            outputFormat = outputFormat,
+            preferredModel = modelOption,
+            sceneIndex = 0,
+            personalApiKeyOverride = personalApiKey
+        )
 
         val dir = File(context.applicationContext.filesDir, "documentaries/${docId.ifBlank { "manual_gemini" }}")
         if (!dir.exists()) dir.mkdirs()
@@ -976,92 +1257,6 @@ class DocumentaryAiService {
         file.absolutePath
     }
 
-    private suspend fun generateBitmapViaPersonalGeminiKey(
-        apiKey: String,
-        modelId: String,
-        prompt: String,
-        outputFormat: OutputFormat
-    ): Bitmap = withTimeout(IMAGE_TIMEOUT_MS) {
-        val ratioString = when (outputFormat) {
-            OutputFormat.YOUTUBE_16_9 -> "16:9"
-            OutputFormat.SHORTS_9_16 -> "9:16"
-            OutputFormat.SQUARE_1_1 -> "1:1"
-        }
-        val endpoint = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
-        val conn = (endpoint.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 25_000
-            readTimeout = 65_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            setRequestProperty("x-goog-api-key", apiKey)
-        }
-
-        try {
-            val bodyJson = JSONObject().apply {
-                put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", prompt))
-                        )
-                    )
-                )
-                put(
-                    "generationConfig",
-                    JSONObject().apply {
-                        put("responseModalities", JSONArray().put("IMAGE"))
-                        put(
-                            "imageConfig",
-                            JSONObject().put("aspectRatio", ratioString)
-                        )
-                    }
-                )
-            }
-
-            conn.outputStream.use { out ->
-                out.write(bodyJson.toString().toByteArray(Charsets.UTF_8))
-            }
-
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val rawResponse = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-            if (code !in 200..299) {
-                val parsedErr = runCatching {
-                    JSONObject(rawResponse).optJSONObject("error")?.optString("message").orEmpty()
-                }.getOrDefault("")
-                val msg = parsedErr.ifBlank { "Google Gemini API returned HTTP $code." }
-                throw IOException("Connected Gemini Key error ($code): $msg")
-            }
-
-            val root = JSONObject(rawResponse)
-            val candidates = root.optJSONArray("candidates") ?: JSONArray()
-            for (c in 0 until candidates.length()) {
-                val parts = candidates.optJSONObject(c)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?: continue
-                for (p in 0 until parts.length()) {
-                    val partObj = parts.optJSONObject(p) ?: continue
-                    val inlineData = partObj.optJSONObject("inlineData")
-                        ?: partObj.optJSONObject("inline_data")
-                        ?: continue
-                    val b64 = inlineData.optString("data", "")
-                    if (b64.isNotBlank()) {
-                        val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        if (bmp != null) return@withTimeout bmp
-                    }
-                }
-            }
-            throw IllegalStateException("Connected Gemini account returned no image data for this prompt.")
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     // --- STAGE 4: DOCUMENTARY QUALITY CONTROL AUDIT ---
 
     suspend fun runQualityControlAudit(
@@ -1071,33 +1266,42 @@ class DocumentaryAiService {
         val scenesDigest = scenes.joinToString("\n") { s ->
             "Frame ${s.orderIndex + 1} [${s.chapterTitle}] '${s.sceneTitle}' | Style: ${s.visualStyle} | Transition: ${s.transitionStyle} | Date: ${s.dateLabel} | Loc: ${s.locationLabel} | FactStatus: ${s.factStatus} | ReconstructionLabeled: ${s.reconstructionLabeled} | Citation: ${s.citationRef} | Duration: ${s.durationSeconds}s | Narration(${s.narrationText.split(" ").size} words): ${s.narrationText.take(200)} | VisualPrompt: ${s.visualPrompt.take(160)}"
         }
-        val prompt = content {
-            text(
-                """
-                Perform a rigorous pre-render Documentary Quality Control (QC) Audit for:
-                - Title: ${project.title}
-                - Period: ${project.historicalPeriod}
-                - Category: ${project.categoryEnum().displayName}
-                - Narration Preset: ${project.narrationEnum().displayName} (${project.narrationEnum().languageName})
-                - Expected Chapters: ${project.chapters.joinToString(", ")}
-                - Sources Count: ${project.sources.size}
-                - Disputed Accounts Tracked: ${project.disputedAccounts.joinToString("; ")}
-                - Storyboard Frames (${scenes.size} total):
-                $scenesDigest
+        val qcText = """
+            Perform a rigorous pre-render Documentary Quality Control (QC) Audit for:
+            - Title: ${project.title}
+            - Period: ${project.historicalPeriod}
+            - Category: ${project.categoryEnum().displayName}
+            - Narration Preset: ${project.narrationEnum().displayName} (${project.narrationEnum().languageName})
+            - Expected Chapters: ${project.chapters.joinToString(", ")}
+            - Sources Count: ${project.sources.size}
+            - Disputed Accounts Tracked: ${project.disputedAccounts.joinToString("; ")}
+            - Storyboard Frames (${scenes.size} total):
+            $scenesDigest
 
-                Evaluate all 8 mandatory QC dimensions (return exactly 8 items in `checks`):
-                1. Narration vs Script Alignment
-                2. Scene Visual Relevance & Zero Repeated Imagery
-                3. Missing Scene & Chapter Coverage
-                4. Subtitle Synchronization & Word-Rate Pacing
-                5. Period Clothing & Architecture Consistency
-                6. Audio Levels & Soundscape Balance
-                7. Citation-to-Claim Verification
-                8. Disputed / Uncertain Information & Reconstruction Labeling
-                """.trimIndent()
-            )
-        }
-        val json = streamJsonObjectWithFallback(primaryQcModel, fallbackQcModel, prompt)
+            Evaluate all 8 mandatory QC dimensions (return exactly 8 items in `checks`):
+            1. Narration vs Script Alignment
+            2. Scene Visual Relevance & Zero Repeated Imagery
+            3. Missing Scene & Chapter Coverage
+            4. Subtitle Synchronization & Word-Rate Pacing
+            5. Period Clothing & Architecture Consistency
+            6. Audio Levels & Soundscape Balance
+            7. Citation-to-Claim Verification
+            8. Disputed / Uncertain Information & Reconstruction Labeling
+        """.trimIndent()
+        val prompt = content { text(qcText) }
+        val json = streamJsonObjectWithFallback(
+            primary = primaryQcModel,
+            fallback = fallbackQcModel,
+            promptContent = prompt,
+            personalPromptText = qcText,
+            personalSchemaContract = """
+                {
+                  "qcScore": 92,
+                  "qcSummary": "string",
+                  "checks": [{"category": "string", "status": "PASS|WARNING|FLAGGED", "detail": "string"}]
+                }
+            """.trimIndent()
+        )
         val checksArr = json.optJSONArray("checks") ?: JSONArray()
         val checks = (0 until checksArr.length()).map { i ->
             val obj = checksArr.getJSONObject(i)
@@ -1121,29 +1325,55 @@ class DocumentaryAiService {
         scene: DocumentaryScene,
         directorInstruction: String
     ): DocumentaryScene = withContext(Dispatchers.IO) {
-        val prompt = content {
-            text(
-                """
-                Revise this single documentary storyboard frame based on the director's note while preserving historical accuracy and continuity.
-                - Documentary: ${project.title} (${project.historicalPeriod})
-                - Narration Language: ${project.narrationEnum().languageName} (${project.narrationEnum().displayName})
-                - Current Frame #${scene.orderIndex + 1}:
-                  Chapter: ${scene.chapterTitle}
-                  Title: ${scene.sceneTitle}
-                  Visual Style: ${scene.visualStyle}
-                  Transition & Camera: ${scene.transitionStyle}
-                  Date: ${scene.dateLabel}
-                  Location: ${scene.locationLabel}
-                  Narration: ${scene.narrationText}
-                  Visual Prompt: ${scene.visualPrompt}
-                  Citation: ${scene.citationRef}
-                - Director Revision Request: $directorInstruction
+        val revisionText = """
+            Revise this single documentary storyboard frame based on the director's note while preserving historical accuracy and continuity.
+            - Documentary: ${project.title} (${project.historicalPeriod})
+            - Narration Language: ${project.narrationEnum().languageName} (${project.narrationEnum().displayName})
+            - Current Frame #${scene.orderIndex + 1}:
+              Chapter: ${scene.chapterTitle}
+              Title: ${scene.sceneTitle}
+              Visual Style: ${scene.visualStyle}
+              Transition & Camera: ${scene.transitionStyle}
+              Date: ${scene.dateLabel}
+              Location: ${scene.locationLabel}
+              Narration: ${scene.narrationText}
+              Visual Prompt: ${scene.visualPrompt}
+              Citation: ${scene.citationRef}
+            - Director Revision Request: $directorInstruction
 
-                Never invent historical facts or fake quotes. Keep reconstructionLabeled = true for reconstructed visuals.
-                """.trimIndent()
-            )
-        }
-        val revisedJson = streamJsonObjectWithFallback(primarySceneRevisionModel, fallbackSceneRevisionModel, prompt)
+            Never invent historical facts or fake quotes. Keep reconstructionLabeled = true for reconstructed visuals.
+        """.trimIndent()
+        val prompt = content { text(revisionText) }
+        val revisedJson = streamJsonObjectWithFallback(
+            primary = primarySceneRevisionModel,
+            fallback = fallbackSceneRevisionModel,
+            promptContent = prompt,
+            personalPromptText = revisionText,
+            personalSchemaContract = """
+                {
+                  "chapterTitle": "string",
+                  "sceneTitle": "string",
+                  "visualStyle": "string",
+                  "shotType": "string",
+                  "lightingMood": "string",
+                  "uniqueVisualAnchor": "string",
+                  "narrationText": "string",
+                  "visualPrompt": "string",
+                  "durationSeconds": 30,
+                  "reconstructionLabeled": true,
+                  "factStatus": "ESTABLISHED|DISPUTED|RECONSTRUCTION",
+                  "dateLabel": "string",
+                  "locationLabel": "string",
+                  "keyFigures": "string",
+                  "subtitleCue": "string",
+                  "soundCue": "string",
+                  "transitionStyle": "CROSSFADE|DIP_TO_BLACK|KEN_BURNS_PUSH|MAP_WIPE|IRIS_DISSOLVE",
+                  "cameraMotion": "ZOOM_IN|ZOOM_OUT|PAN_LEFT|PAN_RIGHT|DRIFT_UP|STATIC_FOCUS",
+                  "citationRef": "string",
+                  "disputedNote": "string"
+                }
+            """.trimIndent()
+        )
         val revised = parseSceneObject(revisedJson, scene.orderIndex, null)
         revised.copy(
             id = scene.id,
@@ -1162,28 +1392,45 @@ class DocumentaryAiService {
     ): ScriptProductionSuggestion = withContext(Dispatchers.IO) {
         val instantBaseline = ScriptAutoSuggestEngine.analyzeInstant(topic, script)
         val combinedWordCount = script.trim().split(Regex("\\s+")).count { it.isNotBlank() }
-        val prompt = content {
-            text(
-                """
-                Act as an executive documentary showrunner and audio-visual director.
-                Analyze the user's documentary topic and/or script below and recommend the optimal production settings so EVERY control matches the script accurately.
+        val suggestText = """
+            Act as an executive documentary showrunner and audio-visual director.
+            Analyze the user's documentary topic and/or script below and recommend the optimal production settings so EVERY control matches the script accurately.
 
-                - Topic Input: ${topic.ifBlank { "(Not provided — infer a compelling working title from the script)" }}
-                - Script Word Count: $combinedWordCount words
-                - Script / Notes:
-                ${script.take(9000).ifBlank { "(Topic only — recommend best defaults for a rich documentary on this topic)" }}
+            - Topic Input: ${topic.ifBlank { "(Not provided — infer a compelling working title from the script)" }}
+            - Script Word Count: $combinedWordCount words
+            - Script / Notes:
+            ${script.take(9000).ifBlank { "(Topic only — recommend best defaults for a rich documentary on this topic)" }}
 
-                GUIDELINES:
-                1. Language & Voice: If the script is in Urdu (Arabic/Nastaliq script or Roman Urdu), select URDU_SOOTHING_JALEEL (Jaleel — Smooth Soothing Male Urdu). If the script is in Hindi (Devanagari or Hinglish), select one of HINDI_CALM_MALE (Kabir), HINDI_DECENT_SCHOLAR (Raghav), or HINDI_DEEP_STORYTELLER (Vikram) based on tone. If English, select one of CALM_MALE_ENGLISH (Aarav), DECENT_BRITISH_MALE (Arthur), WARM_BARITONE_ENGLISH (Marcus), POWERFUL_STORYTELLER, or DRAMATIC_CINEMATIC. If Arabic, select ARABIC_NARRATION.
-                2. Duration & Frames: Estimate realistic speaking duration at ~130 words/min (~2.15 words/sec; ~1.85 words/sec for soothing Urdu) if a full script is provided, or respect any duration explicitly mentioned by the user (e.g., 10 min, 15 min). Choose `recommendedFrameCount` between 6 and 36 so frames are rich and non-repetitive.
-                3. Format: Use SHORTS_9_16 only for very short (< 2 min) vertical scripts or explicit Shorts/Reels requests; otherwise use YOUTUBE_16_9.
-                4. Color Grade, Soundscape & Transition: Match the historical era, genre, and emotional mood of the script.
-                5. Chapters: Provide 4 to 10 concrete chapter titles tailored directly to the script's progression (extracting existing headings if present).
-                """.trimIndent()
-            )
-        }
+            GUIDELINES:
+            1. Language & Voice: If the script is in Urdu (Arabic/Nastaliq script or Roman Urdu), select URDU_MALE_JALEEL_DEEP (for epic/war/historical grandeur) or URDU_SOOTHING_JALEEL (Jaleel — Smooth Soothing Male Urdu). If the script is in Hindi (Devanagari or Hinglish), select one of HINDI_CALM_MALE (Kabir), HINDI_DECENT_SCHOLAR (Raghav), or HINDI_DEEP_STORYTELLER (Vikram) based on tone. If English, select one of CALM_MALE_ENGLISH (Aarav), DECENT_BRITISH_MALE (Arthur), WARM_BARITONE_ENGLISH (Marcus), POWERFUL_STORYTELLER, or DRAMATIC_CINEMATIC. If Arabic, select ARABIC_NARRATION.
+            2. Duration & Frames: Estimate realistic speaking duration at ~130 words/min (~2.15 words/sec; ~1.85 words/sec for soothing Urdu) if a full script is provided, or respect any duration explicitly mentioned by the user (e.g., 10 min, 15 min). Choose `recommendedFrameCount` between 6 and 36 so frames are rich and non-repetitive.
+            3. Format: Use SHORTS_9_16 only for very short (< 2 min) vertical scripts or explicit Shorts/Reels requests; otherwise use YOUTUBE_16_9.
+            4. Color Grade, Soundscape & Transition: Match the historical era, genre, and emotional mood of the script.
+            5. Chapters: Provide 4 to 10 concrete chapter titles tailored directly to the script's progression (extracting existing headings if present).
+        """.trimIndent()
+        val prompt = content { text(suggestText) }
 
-        val json = streamJsonObjectWithFallback(primarySuggestModel, fallbackSuggestModel, prompt)
+        val json = streamJsonObjectWithFallback(
+            primary = primarySuggestModel,
+            fallback = fallbackSuggestModel,
+            promptContent = prompt,
+            personalPromptText = suggestText,
+            personalSchemaContract = """
+                {
+                  "suggestedTopic": "string",
+                  "category": "HISTORICAL|ISLAMIC_HISTORY|BIOGRAPHY|WAR_HISTORY|ANCIENT_CIVILIZATIONS|ARCHAEOLOGICAL|SCIENCE|SPACE|NATURE|MYSTERY|EDUCATIONAL|POLITICAL_HISTORY|ARCHITECTURE_HERITAGE",
+                  "narrationPreset": "URDU_SOOTHING_JALEEL|URDU_MALE_JALEEL_DEEP|URDU_NARRATION|HINDI_CALM_MALE|HINDI_DECENT_SCHOLAR|HINDI_DEEP_STORYTELLER|CALM_MALE_ENGLISH|DECENT_BRITISH_MALE|WARM_BARITONE_ENGLISH|DEEP_MALE|POWERFUL_STORYTELLER|DRAMATIC_CINEMATIC|ARABIC_NARRATION",
+                  "durationMinutes": 10,
+                  "recommendedFrameCount": 16,
+                  "outputFormat": "YOUTUBE_16_9|SHORTS_9_16|SQUARE_1_1",
+                  "colorGrade": "ARCHIVAL_AMBER|CINEMA_TEAL_OCHRE|SEPIA_CHRONICLE|OBSIDIAN_NOIR|NATURAL_MUSEUM",
+                  "soundscape": "HISTORICAL_ORCHESTRAL|SACRED_OUD_AMBIENT|CHAMBER_STRINGS|TACTICAL_PERCUSSION|COSMIC_SYNTH|MYSTERY_DRONE|NATURAL_ETHNO_WIND",
+                  "preferredTransition": "CROSSFADE|DIP_TO_BLACK|KEN_BURNS_PUSH|MAP_WIPE|IRIS_DISSOLVE",
+                  "suggestedChapters": ["string"],
+                  "reasoning": "string"
+                }
+            """.trimIndent()
+        )
         val category = DocumentaryCategory.fromRaw(json.optString("category", ""))
         val narration = NarrationPreset.fromRaw(json.optString("narrationPreset", ""))
         val format = OutputFormat.fromRaw(json.optString("outputFormat", ""))

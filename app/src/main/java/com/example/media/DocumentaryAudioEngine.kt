@@ -54,9 +54,10 @@ object TtsMaleVoiceSelector {
         "en-us-x-iom", "en-us-x-tpd", "en-us-x-iob",
         // Australian English (en-AU) male neural voice IDs
         "en-au-x-aub", "en-au-x-aud",
-        // Arabic / Urdu male voice IDs (including Jaleel soothing Urdu neural voices)
+        // Arabic / Urdu male neural voice IDs (Jaleel Urdu male voices)
         "ar-xa-x-ard", "ar-xa-x-arc",
-        "ur-pk-x-urm", "ur-pk-x-cfn", "ur-pk-x-urd", "ur-pk-x-ure", "ur-in-x-urm"
+        "ur-pk-x-urm", "ur-pk-x-urd", "ur-pk-x-ure", "ur-pk-x-urc",
+        "ur-in-x-urm", "ur-in-x-urd", "ur-in-x-ure"
     )
 
     private val KNOWN_GOOGLE_FEMALE_CODES = setOf(
@@ -65,7 +66,9 @@ object TtsMaleVoiceSelector {
         "en-gb-x-gba", "en-gb-x-gbc", "en-gb-x-fis",
         "en-us-x-sfg", "en-us-x-iog", "en-us-x-tpc", "en-us-x-tpf",
         "en-au-x-aua", "en-au-x-auc",
-        "ur-pk-x-urf", "ur-pk-x-ura", "ur-in-x-ura"
+        // Google Urdu default female voice codes (cfn/urf/ura)
+        "ur-pk-x-cfn", "ur-in-x-cfn",
+        "ur-pk-x-urf", "ur-pk-x-ura", "ur-in-x-ura", "ur-in-x-urf"
     )
 
     fun selectBestVoice(engine: TextToSpeech, preset: NarrationPreset): Voice? {
@@ -76,16 +79,31 @@ object TtsMaleVoiceSelector {
         val targetLang = targetLocale.language.lowercase(Locale.US)
         val targetCountry = targetLocale.country.lowercase(Locale.US)
 
+        // Score ALL matching-language voices (local AND network) together so a genuine male
+        // voice (even network neural) ALWAYS beats a local female voice!
         val sameLang = available.filter { v ->
-            v.locale?.language?.lowercase(Locale.US) == targetLang && !v.isNetworkConnectionRequired
-        }.ifEmpty {
-            available.filter { v -> v.locale?.language?.lowercase(Locale.US) == targetLang }
+            v.locale?.language?.lowercase(Locale.US) == targetLang
         }
         if (sameLang.isEmpty()) return null
 
         return sameLang.maxByOrNull { voice ->
             scoreVoice(voice, preset, targetCountry)
         }
+    }
+
+    internal fun isKnownMaleVoiceName(voiceNameRaw: String): Boolean {
+        val name = voiceNameRaw.lowercase(Locale.US)
+        return KNOWN_GOOGLE_MALE_CODES.any { name.contains(it) } ||
+            (name.contains("male") && !name.contains("female")) ||
+            name.contains("_m_") || name.contains("-m-") || name.endsWith("-m") ||
+            name.contains("urdu_m") || name.contains("ur_m")
+    }
+
+    internal fun isKnownFemaleVoiceName(voiceNameRaw: String): Boolean {
+        val name = voiceNameRaw.lowercase(Locale.US)
+        return KNOWN_GOOGLE_FEMALE_CODES.any { name.contains(it) } ||
+            name.contains("female") ||
+            name.contains("_f_") || name.contains("-f-") || name.endsWith("-f")
     }
 
     internal fun scoreVoiceNameForPreset(
@@ -100,41 +118,38 @@ object TtsMaleVoiceSelector {
         val targetCountry = Locale.forLanguageTag(preset.languageTag).country.lowercase(Locale.US)
         var score = 0
 
-        // 1. Exact preferred token match for this specific male persona (highest priority so each male voice sounds distinct)
+        // 1. Exact preferred token match for this specific male persona
         preset.preferredVoiceTokens.forEachIndexed { idx, token ->
             if (name.contains(token.lowercase(Locale.US))) {
-                score += (120 - idx * 20).coerceAtLeast(35)
+                score += (120 - idx * 16).coerceAtLeast(30)
             }
         }
 
-        // 2. Strict gender alignment (free male voices vs female voices)
-        val isKnownMale = KNOWN_GOOGLE_MALE_CODES.any { name.contains(it) } ||
-            name.contains("male") && !name.contains("female") ||
-            name.contains("_m_") || name.endsWith("-m")
-        val isKnownFemale = KNOWN_GOOGLE_FEMALE_CODES.any { name.contains(it) } ||
-            name.contains("female") || name.contains("_f_") || name.endsWith("-f")
+        // 2. Strict gender alignment — genuine male voice ALWAYS outranks female voice (even local vs network)
+        val isKnownMale = isKnownMaleVoiceName(name)
+        val isKnownFemale = isKnownFemaleVoiceName(name)
 
         if (preset.isMale) {
-            if (isKnownMale) score += 90
-            if (isKnownFemale) score -= 140
+            if (isKnownMale) score += 260
+            if (isKnownFemale) score -= 280
         } else {
-            if (isKnownFemale) score += 90
-            if (isKnownMale) score -= 100
+            if (isKnownFemale) score += 220
+            if (isKnownMale) score -= 220
         }
 
-        // 3. Regional accent match (e.g., en-IN vs en-GB vs en-US, hi-IN)
+        // 3. Regional accent match (e.g., ur-PK vs ur-IN, en-IN vs en-GB vs en-US, hi-IN)
         if (targetCountry.isNotBlank() && country == targetCountry) {
             score += 35
         }
 
-        // 4. Neural / high-quality voice preference & offline reliability
+        // 4. Neural / high-quality voice preference & offline reliability tie-breaker
         score += when {
             quality >= Voice.QUALITY_VERY_HIGH -> 30
             quality >= Voice.QUALITY_HIGH -> 20
             quality >= Voice.QUALITY_NORMAL -> 10
             else -> 0
         }
-        if (!requiresNetwork) score += 18
+        if (!requiresNetwork) score += 20
         if (name.contains("local")) score += 10
         if (name.contains("network")) score += 6
 
@@ -150,13 +165,41 @@ object TtsMaleVoiceSelector {
             requiresNetwork = voice.isNetworkConnectionRequired,
             preset = preset
         )
-        if (preset.isMale && features.any { it.equals("male", ignoreCase = true) }) score += 80
-        if (preset.isMale && features.any { it.equals("female", ignoreCase = true) }) score -= 120
-        if (!preset.isMale && features.any { it.equals("female", ignoreCase = true) }) score += 80
+        if (preset.isMale && features.any { it.equals("male", ignoreCase = true) }) score += 120
+        if (preset.isMale && features.any { it.equals("female", ignoreCase = true) }) score -= 180
+        if (!preset.isMale && features.any { it.equals("female", ignoreCase = true) }) score += 120
         if (targetCountry.isNotBlank() && voice.locale?.country.equals(targetCountry, ignoreCase = true)) {
             score += 5
         }
         return score
+    }
+
+    /**
+     * Computes guaranteed baritone/male pitch calibration:
+     * - Native male voice: keeps preset's natural resonant male pitch.
+     * - Device only has a female voice for Urdu/Hindi: shifts pitch cleanly into genuine male baritone
+     *   register (~0.62–0.70) so Jaleel Male ALWAYS sounds authentically male on every Android phone.
+     */
+    internal fun computeTunedPitch(
+        preset: NarrationPreset,
+        voiceNameRaw: String,
+        hasMaleFeature: Boolean = false,
+        hasFemaleFeature: Boolean = false
+    ): Float {
+        if (!preset.isMale) return preset.ttsPitch.coerceIn(0.85f, 1.18f)
+        val confirmedMale = hasMaleFeature || isKnownMaleVoiceName(voiceNameRaw)
+        val confirmedFemale = hasFemaleFeature || isKnownFemaleVoiceName(voiceNameRaw)
+        return when {
+            confirmedMale && !confirmedFemale -> preset.ttsPitch.coerceIn(0.72f, 1.05f)
+            confirmedFemale -> {
+                val baseDrop = if (preset == NarrationPreset.URDU_MALE_JALEEL_DEEP) 0.24f else 0.20f
+                (preset.ttsPitch - baseDrop).coerceIn(0.58f, 0.70f)
+            }
+            else -> {
+                val unknownDrop = if (preset == NarrationPreset.URDU_MALE_JALEEL_DEEP) 0.16f else 0.12f
+                (preset.ttsPitch - unknownDrop).coerceIn(0.64f, 0.78f)
+            }
+        }
     }
 
     fun applyVoiceAndTuning(engine: TextToSpeech, preset: NarrationPreset): Voice? {
@@ -171,16 +214,13 @@ object TtsMaleVoiceSelector {
             setLocaleWithFallback(engine, locale)
         }
 
-        // If we got an actual native male voice, keep pitch closer to natural (calm & decent, never robotic).
-        // If only a default/unknown voice is present on a male preset, gently deepen pitch slightly.
-        val voiceName = bestVoice?.name?.lowercase(Locale.US).orEmpty()
-        val gotConfirmedMaleVoice = KNOWN_GOOGLE_MALE_CODES.any { voiceName.contains(it) } ||
-            (voiceName.contains("male") && !voiceName.contains("female"))
-        val tunedPitch = if (preset.isMale && !gotConfirmedMaleVoice) {
-            (preset.ttsPitch - 0.08f).coerceIn(0.72f, 0.92f)
-        } else {
-            preset.ttsPitch.coerceIn(0.75f, 1.15f)
-        }
+        val features = runCatching { bestVoice?.features }.getOrNull().orEmpty()
+        val tunedPitch = computeTunedPitch(
+            preset = preset,
+            voiceNameRaw = bestVoice?.name.orEmpty(),
+            hasMaleFeature = features.any { it.equals("male", ignoreCase = true) },
+            hasFemaleFeature = features.any { it.equals("female", ignoreCase = true) }
+        )
         engine.setPitch(tunedPitch)
         engine.setSpeechRate(preset.ttsSpeechRate.coerceIn(0.75f, 1.08f))
         return bestVoice
@@ -319,9 +359,9 @@ class DocumentaryAudioEngine(context: Context) {
                 val queueMode = if (isFirst) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                 val chunkId = if (isLast) finalChunkId else "${utteranceId}_c$idx"
                 engine.speak(sentence, queueMode, params, chunkId)
-                // Add calm natural breathing pause between sentences (extra soothing 320ms pause for Jaleel Urdu)
+                // Add calm natural breathing pause between sentences (extra soothing 330ms pause for Jaleel Urdu)
                 if (!isLast) {
-                    val pauseMs = if (preset == NarrationPreset.URDU_SOOTHING_JALEEL) 320L else 260L
+                    val pauseMs = if (preset.isJaleelUrdu()) 330L else 260L
                     engine.playSilentUtterance(pauseMs, TextToSpeech.QUEUE_ADD, "${utteranceId}_p$idx")
                 }
             }

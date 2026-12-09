@@ -44,8 +44,10 @@ import android.os.Environment
 import android.provider.MediaStore
 import java.io.FileInputStream
 
+import com.example.model.EditingEffect
 import com.example.model.NarrationPreset
 import java.nio.ByteBuffer
+import android.graphics.RadialGradient
 
 private const val TAG = "DocumentaryExportEngine"
 
@@ -58,7 +60,8 @@ data class VideoStitchOptions(
     val transitionDurationSeconds: Float = 0.75f,
     val overrideOutputFormat: OutputFormat? = null,
     val overrideColorGrade: ColorGradePreset? = null,
-    val overrideNarrationPreset: NarrationPreset? = null
+    val overrideNarrationPreset: NarrationPreset? = null,
+    val overrideEditingEffect: EditingEffect? = null
 )
 
 data class ExportArtifacts(
@@ -507,7 +510,8 @@ object DocumentaryExportEngine {
                                 bitmap = currentBitmap,
                                 progress = progress,
                                 colorGrade = colorGrade,
-                                alpha = (entryFade * 255).toInt()
+                                alpha = (entryFade * 255).toInt(),
+                                overrideEffect = options.overrideEditingEffect
                             )
                             drawSceneOverlays(canvas, width, height, scene, (entryFade * 255).toInt(), options, progress)
                         }
@@ -610,10 +614,11 @@ object DocumentaryExportEngine {
         val outAlpha = ((1f - t) * 255).toInt().coerceIn(0, 255)
         val inAlpha = (t * 255).toInt().coerceIn(0, 255)
 
+        val fx = options.overrideEditingEffect
         when (transitionMode) {
             TransitionMode.CROSSFADE -> {
-                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255)
-                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, inAlpha)
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255, fx)
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, inAlpha, fx)
                 if (t < 0.5f) {
                     drawSceneOverlays(canvas, width, height, outScene, ((1f - t * 2f) * 255).toInt(), options)
                 } else {
@@ -624,11 +629,11 @@ object DocumentaryExportEngine {
             TransitionMode.DIP_TO_BLACK -> {
                 if (t < 0.5f) {
                     val alpha = ((1f - t * 2f) * 255).toInt().coerceIn(0, 255)
-                    drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, alpha)
+                    drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, alpha, fx)
                     drawSceneOverlays(canvas, width, height, outScene, alpha, options)
                 } else {
                     val alpha = (((t - 0.5f) * 2f) * 255).toInt().coerceIn(0, 255)
-                    drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, alpha)
+                    drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, alpha, fx)
                     drawSceneOverlays(canvas, width, height, inScene, alpha, options)
                 }
             }
@@ -637,12 +642,12 @@ object DocumentaryExportEngine {
                 val shift = width * t
                 canvas.save()
                 canvas.translate(-shift * 0.35f, 0f)
-                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, outAlpha)
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, outAlpha, fx)
                 canvas.restore()
 
                 canvas.save()
                 canvas.translate((width - shift) * 0.35f, 0f)
-                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, inAlpha)
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, inAlpha, fx)
                 canvas.restore()
 
                 val activeScene = if (t < 0.5f) outScene else inScene
@@ -651,11 +656,11 @@ object DocumentaryExportEngine {
             }
 
             TransitionMode.MAP_WIPE -> {
-                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255)
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255, fx)
                 val wipeX = width * t
                 canvas.save()
                 canvas.clipRect(0f, 0f, wipeX, height.toFloat())
-                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, 255)
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, 255, fx)
                 canvas.restore()
 
                 // Subtle golden editorial edge shimmer along wipe seam
@@ -673,14 +678,14 @@ object DocumentaryExportEngine {
             }
 
             TransitionMode.IRIS_DISSOLVE -> {
-                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255)
+                drawSceneLayer(canvas, width, height, outScene, outBitmap, outProgress, colorGrade, 255, fx)
                 val maxRadius = hypot(width / 2.0, height / 2.0).toFloat() * 1.15f
                 val path = Path().apply {
                     addCircle(width / 2f, height / 2f, maxRadius * t, Path.Direction.CW)
                 }
                 canvas.save()
                 canvas.clipPath(path)
-                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, (inAlpha.coerceAtLeast(180)))
+                drawSceneLayer(canvas, width, height, inScene, inBitmap, inProgress, colorGrade, (inAlpha.coerceAtLeast(180)), fx)
                 canvas.restore()
                 val activeScene = if (t < 0.5f) outScene else inScene
                 val overlayAlpha = if (t < 0.5f) ((1f - t * 2f) * 255).toInt() else (((t - 0.5f) * 2f) * 255).toInt()
@@ -697,7 +702,8 @@ object DocumentaryExportEngine {
         bitmap: Bitmap?,
         progress: Float,
         colorGrade: ColorGradePreset,
-        alpha: Int
+        alpha: Int,
+        overrideEffect: EditingEffect? = null
     ) {
         val clampedAlpha = alpha.coerceIn(0, 255)
         if (clampedAlpha == 0) return
@@ -755,11 +761,177 @@ object DocumentaryExportEngine {
                 this.alpha = clampedAlpha
                 shader = LinearGradient(
                     0f, 0f, width.toFloat(), height.toFloat(),
-                    Color.parseColor("#141923"), Color.parseColor("#241C11"),
+                    Color.parseColor("#0D1322"), Color.parseColor("#1D263B"),
                     Shader.TileMode.CLAMP
                 )
             }
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fallbackPaint)
+        }
+
+        val activeEffect = overrideEffect ?: scene.editingEffect()
+        if (activeEffect != EditingEffect.NONE) {
+            drawEditingEffectOverlay(canvas, width, height, activeEffect, progress, clampedAlpha)
+        }
+    }
+
+    private fun drawEditingEffectOverlay(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        effect: EditingEffect,
+        progress: Float,
+        alpha: Int
+    ) {
+        val factor = (alpha / 255f).coerceIn(0f, 1f)
+        if (factor < 0.05f) return
+
+        when (effect) {
+            EditingEffect.NONE -> Unit
+
+            EditingEffect.CINEMA_BARS -> {
+                val barHeight = height * 0.115f
+                val barPaint = Paint().apply { color = Color.argb((245 * factor).toInt(), 4, 6, 10) }
+                canvas.drawRect(0f, 0f, width.toFloat(), barHeight, barPaint)
+                canvas.drawRect(0f, height - barHeight, width.toFloat(), height.toFloat(), barPaint)
+                val accentLine = Paint().apply {
+                    color = Color.argb((70 * factor).toInt(), 240, 185, 77)
+                    strokeWidth = 1.5f
+                }
+                canvas.drawLine(0f, barHeight, width.toFloat(), barHeight, accentLine)
+                canvas.drawLine(0f, height - barHeight, width.toFloat(), height - barHeight, accentLine)
+            }
+
+            EditingEffect.FILM_GRAIN -> {
+                val seed = (progress * 1000f).toInt() * 31 + 17
+                val speckPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+                var hash = seed
+                repeat(160) {
+                    hash = (hash * 1103515245 + 12345) and 0x7fffffff
+                    val x = (hash % width).toFloat()
+                    hash = (hash * 1103515245 + 12345) and 0x7fffffff
+                    val y = (hash % height).toFloat()
+                    val bright = (hash and 1) == 0
+                    speckPaint.color = if (bright) {
+                        Color.argb((32 * factor).toInt(), 255, 244, 214)
+                    } else {
+                        Color.argb((42 * factor).toInt(), 12, 10, 8)
+                    }
+                    canvas.drawCircle(x, y, 1.4f, speckPaint)
+                }
+                // Subtle warm celluloid wash
+                val wash = Paint().apply { color = Color.argb((18 * factor).toInt(), 240, 190, 110) }
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), wash)
+            }
+
+            EditingEffect.GOLDEN_GLOW -> {
+                val drift = kotlin.math.sin(progress * Math.PI * 2.0).toFloat() * width * 0.08f
+                val flarePaint = Paint().apply {
+                    shader = RadialGradient(
+                        width * 0.14f + drift,
+                        height * 0.18f,
+                        width * 0.65f,
+                        intArrayOf(
+                            Color.argb((135 * factor).toInt(), 255, 198, 92),
+                            Color.argb((55 * factor).toInt(), 240, 140, 50),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.45f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), flarePaint)
+            }
+
+            EditingEffect.DEEP_VIGNETTE -> {
+                val radius = hypot(width / 2.0, height / 2.0).toFloat() * 1.05f
+                val vigPaint = Paint().apply {
+                    shader = RadialGradient(
+                        width / 2f,
+                        height / 2f,
+                        radius,
+                        intArrayOf(
+                            Color.TRANSPARENT,
+                            Color.argb((60 * factor).toInt(), 0, 0, 0),
+                            Color.argb((215 * factor).toInt(), 4, 6, 12)
+                        ),
+                        floatArrayOf(0.35f, 0.72f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), vigPaint)
+            }
+
+            EditingEffect.DREAMY_BLOOM -> {
+                val bloomPaint = Paint().apply {
+                    shader = RadialGradient(
+                        width / 2f,
+                        height * 0.42f,
+                        width * 0.75f,
+                        intArrayOf(
+                            Color.argb((68 * factor).toInt(), 255, 245, 224),
+                            Color.argb((26 * factor).toInt(), 160, 215, 255),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.55f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bloomPaint)
+            }
+
+            EditingEffect.ARCHIVAL_FRAME -> {
+                val margin = width * 0.032f
+                val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 3f
+                    color = Color.argb((140 * factor).toInt(), 230, 195, 130)
+                }
+                canvas.drawRect(margin, margin, width - margin, height - margin, framePaint)
+                val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1.2f
+                    color = Color.argb((80 * factor).toInt(), 230, 195, 130)
+                }
+                canvas.drawRect(margin + 7f, margin + 7f, width - margin - 7f, height - margin - 7f, innerPaint)
+                // Gentle vertical film scratch line
+                val scratchX = width * (0.22f + (progress * 0.55f) % 0.55f)
+                val scratchPaint = Paint().apply {
+                    color = Color.argb((36 * factor).toInt(), 255, 240, 205)
+                    strokeWidth = 1f
+                }
+                canvas.drawLine(scratchX, margin, scratchX, height - margin, scratchPaint)
+            }
+
+            EditingEffect.HOLO_GRID -> {
+                // Subtle futuristic telemetry scanlines & corner brackets
+                val scanPaint = Paint().apply {
+                    color = Color.argb((24 * factor).toInt(), 56, 217, 245)
+                    strokeWidth = 1f
+                }
+                var y = 0f
+                while (y < height) {
+                    canvas.drawLine(0f, y, width.toFloat(), y, scanPaint)
+                    y += 10f
+                }
+                val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb((165 * factor).toInt(), 56, 217, 245)
+                    strokeWidth = 2.5f
+                }
+                val pad = width * 0.035f
+                val arm = width * 0.045f
+                // Top-left
+                canvas.drawLine(pad, pad, pad + arm, pad, bracketPaint)
+                canvas.drawLine(pad, pad, pad, pad + arm, bracketPaint)
+                // Top-right
+                canvas.drawLine(width - pad - arm, pad, width - pad, pad, bracketPaint)
+                canvas.drawLine(width - pad, pad, width - pad, pad + arm, bracketPaint)
+                // Bottom-left
+                canvas.drawLine(pad, height - pad, pad + arm, height - pad, bracketPaint)
+                canvas.drawLine(pad, height - pad - arm, pad, height - pad, bracketPaint)
+                // Bottom-right
+                canvas.drawLine(width - pad - arm, height - pad, width - pad, height - pad, bracketPaint)
+                canvas.drawLine(width - pad, height - pad - arm, width - pad, height - pad, bracketPaint)
+            }
         }
     }
 

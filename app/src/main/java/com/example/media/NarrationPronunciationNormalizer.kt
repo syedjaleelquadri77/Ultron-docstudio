@@ -93,16 +93,25 @@ object NarrationPronunciationNormalizer {
             .map { it.trim() }
             .filter { it.isNotBlank() }
 
+        val isUrdu = preset.isUrdu()
+        val maxSentenceLen = if (isUrdu) 155 else 190
+        val maxClauseBuf = if (isUrdu) 142 else 175
+
         val chunks = mutableListOf<String>()
         for (sentence in initial) {
-            if (sentence.length <= 190) {
+            if (sentence.length <= maxSentenceLen) {
                 chunks.add(sentence)
             } else {
-                // Sub-split extra-long sentences cleanly at commas (Latin & Urdu) so breathing stays calm and smooth
-                val clauses = sentence.split(Regex("(?<=[,،])\\s+"))
+                // Sub-split extra-long sentences cleanly at commas (Latin & Urdu) and Urdu conjunctions
+                val splitRegex = if (isUrdu) {
+                    Regex("(?<=[,،؛])\\s+|\\s+(?=(?:اور|لیکن|مگر|چنانچہ|جبکہ|کیونکہ|تاہم)\\s)")
+                } else {
+                    Regex("(?<=[,،])\\s+")
+                }
+                val clauses = sentence.split(splitRegex)
                 var buffer = StringBuilder()
                 for (clause in clauses) {
-                    if (buffer.isNotEmpty() && buffer.length + clause.length + 1 > 175) {
+                    if (buffer.isNotEmpty() && buffer.length + clause.length + 1 > maxClauseBuf) {
                         chunks.add(buffer.toString().trim())
                         buffer = StringBuilder()
                     }
@@ -188,9 +197,44 @@ object NarrationPronunciationNormalizer {
         return t
     }
 
+    /**
+     * Maximum-proficiency Urdu Nastaliq & Frequent-Urdu Speech Normalizer:
+     * 1. Converts raw Arabic Unicode codepoints (ك, ي, ى, ة, final ه, tatweel) into proper Pakistani/Indian
+     *    Urdu Nastaliq letters (ک, ی, ہ) so Android Urdu TTS pronounces every syllable cleanly.
+     * 2. Normalizes Urdu/Arabic-Indic numerals, Hijri/CE/BCE year suffixes (ء، ھ، ق۔م۔), units, titles,
+     *    and common documentary English/Roman-Urdu connectives into fluent spoken Urdu.
+     * 3. Converts Latin punctuation inside Urdu prose to proper Urdu pauses (، ۔ ؟) for natural male cadence.
+     */
     private fun normalizeUrduTerms(input: String): String {
         var t = input
-        // Common Urdu historical markers, titles, and units for smooth natural pronunciation
+
+        // 1. Perso-Arabic -> Pure Urdu Nastaliq Orthography normalization (prevents TTS letter-garbling)
+        t = t
+            .replace('\u0643', '\u06A9') // Arabic Kaf ك -> Urdu Kaf ک
+            .replace('\u064A', '\u06CC') // Arabic Yeh ي -> Urdu Choti Yeh ی
+            .replace('\u0649', '\u06CC') // Alef Maksura ى -> Urdu Yeh ی
+            .replace('\u0629', '\u06C1') // Teh Marbuta ة -> Urdu Gol Heh ہ
+            .replace('\u0640', ' ')      // Remove Arabic tatweel stretch bar ـ
+            .replace('\u200C', ' ')      // Normalize stray ZWNJ into clean word break where needed
+        // Convert word-final Arabic Heh (\u0647) to Urdu Gol Heh (\u06C1) so TTS doesn't misread it as aspirated ھ
+        t = t.replace(Regex("\u0647(?=\\s|$|[،۔؟!.,:;])"), "\u06C1")
+
+        // 2. Convert Eastern Urdu (۰-۹) and Arabic-Indic (٠-٩) digits to ASCII digits for reliable Urdu TTS number reading
+        val normalizedDigits = StringBuilder(t.length)
+        for (ch in t) {
+            when (ch) {
+                in '\u06F0'..'\u06F9' -> normalizedDigits.append(('0'.code + (ch.code - '\u06F0'.code)).toChar())
+                in '\u0660'..'\u0669' -> normalizedDigits.append(('0'.code + (ch.code - '\u0660'.code)).toChar())
+                else -> normalizedDigits.append(ch)
+            }
+        }
+        t = normalizedDigits.toString()
+
+        // 3. Historical era markers, Hijri/Gregorian year signs, and academic abbreviations in fluent Urdu
+        t = t.replace(Regex("(\\d{2,4})\\s*ء"), "$1 عیسوی")
+        t = t.replace(Regex("(\\d{2,4})\\s*ع(?=\\s|$|[،۔؟!.,])"), "$1 عیسوی")
+        t = t.replace(Regex("(\\d{2,4})\\s*ھ(?=\\s|$|[،۔؟!.,])"), "$1 ہجری")
+        t = t.replace(Regex("(\\d{2,4})\\s*AH\\b", RegexOption.IGNORE_CASE), "$1 ہجری")
         t = t.replace(Regex("\\bB\\.C\\.E\\.?", RegexOption.IGNORE_CASE), "قبل مسیح")
         t = t.replace(Regex("\\bBCE\\b", RegexOption.IGNORE_CASE), "قبل مسیح")
         t = t.replace(Regex("\\bBC\\b", RegexOption.IGNORE_CASE), "قبل مسیح")
@@ -199,15 +243,43 @@ object NarrationPronunciationNormalizer {
         t = t.replace(Regex("\\bAD\\b", RegexOption.IGNORE_CASE), "عیسوی")
         t = t.replace("ق۔م۔", "قبل مسیح")
         t = t.replace("ق.م.", "قبل مسیح")
+        t = t.replace("صلی اللہ علیہ وسلم", "صلی اللہ علیہ وآلہ وسلم")
+        t = t.replace("(ص)", " صلی اللہ علیہ وآلہ وسلم ")
+        t = t.replace("(رض)", " رضی اللہ عنہ ")
+        t = t.replace("(رح)", " رحمۃ اللہ علیہ ")
+
+        // 4. Titles, units, scales & common documentary structural headers mixed in Urdu scripts
+        t = t.replace(Regex("\\bChapter\\s*(\\d+)", RegexOption.IGNORE_CASE), "باب $1")
+        t = t.replace(Regex("\\bPart\\s*(\\d+)", RegexOption.IGNORE_CASE), "حصہ $1")
+        t = t.replace(Regex("\\bScene\\s*(\\d+)", RegexOption.IGNORE_CASE), "منظر $1")
         t = t.replace(Regex("\\bDr\\.", RegexOption.IGNORE_CASE), "ڈاکٹر ")
         t = t.replace(Regex("\\bProf\\.", RegexOption.IGNORE_CASE), "پروفیسر ")
+        t = t.replace(Regex("\\bvs\\.", RegexOption.IGNORE_CASE), "بمقابلہ ")
         t = t.replace(Regex("\\b(\\d+)\\s*km\\b", RegexOption.IGNORE_CASE), "$1 کلومیٹر")
+        t = t.replace(Regex("\\b(\\d+)\\s*miles?\\b", RegexOption.IGNORE_CASE), "$1 میل")
+        t = t.replace(Regex("\\b(\\d+)\\s*m\\b"), "$1 میٹر")
+        t = t.replace(Regex("\\b(\\d+)\\s*billion\\b", RegexOption.IGNORE_CASE), "$1 ارب")
+        t = t.replace(Regex("\\b(\\d+)\\s*million\\b", RegexOption.IGNORE_CASE), "$1 ملین")
+        t = t.replace(Regex("\\b(\\d+)\\s*thousand\\b", RegexOption.IGNORE_CASE), "$1 ہزار")
         t = t.replace(Regex("(\\d+)\\s*%"), "$1 فیصد")
         t = t.replace("&", " اور ")
-        // Ensure Urdu full stop and question mark always have clean spacing for soothing pauses
+
+        // 5. Frequent Urdu Nastaliq spacing & punctuation fluency (convert Latin , ? ; inside Urdu text to Urdu ، ؟ ؛)
+        val hasUrduScript = t.any { it in '\u0600'..'\u06FF' }
+        if (hasUrduScript) {
+            t = t
+                .replace(",", "، ")
+                .replace("?", "؟ ")
+                .replace(";", "؛ ")
+                // Convert sentence-ending Latin period after an Urdu letter into Urdu full stop (۔)
+                .replace(Regex("([\\u0600-\\u06FF])\\.(\\s|$)"), "$1۔$2")
+        }
+
+        // Ensure clean breathing spacing after every Urdu pause mark
         t = t.replace(Regex("۔(\\S)"), "۔ $1")
         t = t.replace(Regex("؟(\\S)"), "؟ $1")
         t = t.replace(Regex("،(\\S)"), "، $1")
+        t = t.replace(Regex("؛(\\S)"), "؛ $1")
         return t
     }
 }

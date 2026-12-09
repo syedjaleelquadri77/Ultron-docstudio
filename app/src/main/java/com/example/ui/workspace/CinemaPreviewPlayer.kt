@@ -66,10 +66,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import coil.compose.AsyncImage
 import com.example.media.DocumentaryAudioEngine
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.EditingEffect
 import com.example.ui.theme.DisputedAmber
 import com.example.ui.theme.DisputedContainer
 import kotlinx.coroutines.delay
@@ -161,9 +166,19 @@ fun CinemaPreviewPlayer(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(aspectRatio)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xFF07090D))
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(18.dp))
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0xFF050810))
+                .border(
+                    1.25.dp,
+                    Brush.linearGradient(
+                        listOf(
+                            MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f),
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                        )
+                    ),
+                    RoundedCornerShape(22.dp)
+                )
         ) {
             if (currentScene != null) {
                 AnimatedContent(
@@ -269,13 +284,20 @@ fun CinemaPreviewPlayer(
                             }
                         }
 
+                        // LIVE EDITING EFFECT OVERLAY
+                        LiveEditingEffectLayer(
+                            effect = scene.editingEffect(),
+                            progress = motionProgress,
+                            modifier = Modifier.fillMaxSize()
+                        )
+
                         // Cinematic vignette gradient
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        0.0f to Color.Black.copy(alpha = 0.68f),
+                                        0.0f to Color.Black.copy(alpha = 0.65f),
                                         0.28f to Color.Transparent,
                                         0.62f to Color.Transparent,
                                         1.0f to Color.Black.copy(alpha = 0.85f)
@@ -395,11 +417,21 @@ fun CinemaPreviewPlayer(
 
         // CINEMA TRANSPORT BAR
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+            shape = RoundedCornerShape(18.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+                .border(
+                    1.dp,
+                    Brush.horizontalGradient(
+                        listOf(
+                            MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
+                            MaterialTheme.colorScheme.outlineVariant,
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                        )
+                    ),
+                    RoundedCornerShape(18.dp)
+                )
         ) {
             Row(
                 modifier = Modifier
@@ -440,12 +472,22 @@ fun CinemaPreviewPlayer(
                     }
                 }
 
-                Text(
-                    text = if (scenes.isEmpty()) "0 / 0" else "SCENE ${safeIndex + 1} / ${scenes.size}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = if (scenes.isEmpty()) "0 / 0" else "SCENE ${safeIndex + 1} / ${scenes.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    val activeFx = currentScene?.editingEffect() ?: EditingEffect.NONE
+                    if (activeFx != EditingEffect.NONE) {
+                        Text(
+                            text = "FX • ${activeFx.shortName.uppercase()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
@@ -482,6 +524,109 @@ fun CinemaPreviewPlayer(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveEditingEffectLayer(
+    effect: EditingEffect,
+    progress: Float,
+    modifier: Modifier = Modifier
+) {
+    if (effect == EditingEffect.NONE) return
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        when (effect) {
+            EditingEffect.NONE -> Unit
+            EditingEffect.CINEMA_BARS -> {
+                val barH = h * 0.115f
+                drawRect(Color(0xF204060A), Offset.Zero, Size(w, barH))
+                drawRect(Color(0xF204060A), Offset(0f, h - barH), Size(w, barH))
+                drawLine(Color(0x55F0B94D), Offset(0f, barH), Offset(w, barH), strokeWidth = 1.5f)
+                drawLine(Color(0x55F0B94D), Offset(0f, h - barH), Offset(w, h - barH), strokeWidth = 1.5f)
+            }
+            EditingEffect.FILM_GRAIN -> {
+                drawRect(Color(0x16F0BE6E))
+                var hash = (progress * 100f).toInt() * 97 + 13
+                repeat(90) {
+                    hash = (hash * 1103515245 + 12345) and 0x7fffffff
+                    val x = (hash % w.toInt().coerceAtLeast(1)).toFloat()
+                    hash = (hash * 1103515245 + 12345) and 0x7fffffff
+                    val y = (hash % h.toInt().coerceAtLeast(1)).toFloat()
+                    drawCircle(
+                        color = if ((hash and 1) == 0) Color(0x28FFF4D6) else Color(0x320C0A08),
+                        radius = 1.4f,
+                        center = Offset(x, y)
+                    )
+                }
+            }
+            EditingEffect.GOLDEN_GLOW -> {
+                val drift = kotlin.math.sin(progress * Math.PI * 2.0).toFloat() * w * 0.08f
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0x88FFC65C),
+                            Color(0x33F08C32),
+                            Color.Transparent
+                        ),
+                        center = Offset(w * 0.14f + drift, h * 0.18f),
+                        radius = w * 0.65f
+                    )
+                )
+            }
+            EditingEffect.DEEP_VIGNETTE -> {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color.Transparent, Color(0x40000000), Color(0xD804060C)),
+                        center = Offset(w / 2f, h / 2f),
+                        radius = maxOf(w, h) * 0.72f
+                    )
+                )
+            }
+            EditingEffect.DREAMY_BLOOM -> {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0x48FFF5E0), Color(0x1FA0D7FF), Color.Transparent),
+                        center = Offset(w / 2f, h * 0.42f),
+                        radius = w * 0.72f
+                    )
+                )
+            }
+            EditingEffect.ARCHIVAL_FRAME -> {
+                val m = w * 0.032f
+                drawRect(
+                    color = Color(0x8CE6C382),
+                    topLeft = Offset(m, m),
+                    size = Size(w - m * 2, h - m * 2),
+                    style = Stroke(width = 2.5f)
+                )
+                drawRect(
+                    color = Color(0x4DE6C382),
+                    topLeft = Offset(m + 6f, m + 6f),
+                    size = Size(w - (m + 6f) * 2, h - (m + 6f) * 2),
+                    style = Stroke(width = 1f)
+                )
+            }
+            EditingEffect.HOLO_GRID -> {
+                var y = 0f
+                while (y < h) {
+                    drawLine(Color(0x1E38D9F5), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+                    y += 10f
+                }
+                val pad = w * 0.035f
+                val arm = w * 0.055f
+                val hudColor = Color(0xAA38D9F5)
+                drawLine(hudColor, Offset(pad, pad), Offset(pad + arm, pad), 2.5f)
+                drawLine(hudColor, Offset(pad, pad), Offset(pad, pad + arm), 2.5f)
+                drawLine(hudColor, Offset(w - pad - arm, pad), Offset(w - pad, pad), 2.5f)
+                drawLine(hudColor, Offset(w - pad, pad), Offset(w - pad, pad + arm), 2.5f)
+                drawLine(hudColor, Offset(pad, h - pad), Offset(pad + arm, h - pad), 2.5f)
+                drawLine(hudColor, Offset(pad, h - pad - arm), Offset(pad, h - pad), 2.5f)
+                drawLine(hudColor, Offset(w - pad - arm, h - pad), Offset(w - pad, h - pad), 2.5f)
+                drawLine(hudColor, Offset(w - pad, h - pad - arm), Offset(w - pad, h - pad), 2.5f)
             }
         }
     }

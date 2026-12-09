@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.DocumentaryProject
+import com.example.ui.theme.FuturisticGlassCard
 import com.example.ui.theme.VerifiedContainer
 import com.example.ui.theme.VerifiedEmerald
 import com.example.viewmodel.ProjectsUiState
@@ -153,17 +154,13 @@ private fun DocumentaryProjectCard(
     onOpen: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(18.dp),
-        tonalElevation = 2.dp,
+    FuturisticGlassCard(
+        cornerRadius = 20.dp,
+        contentPadding = 16.dp,
         modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
             .clickable(onClick = onOpen)
             .testTag("project_card_${project.id}")
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -272,7 +269,6 @@ private fun DocumentaryProjectCard(
             }
         }
     }
-}
 
 @Composable
 private fun EmptyArchiveState(

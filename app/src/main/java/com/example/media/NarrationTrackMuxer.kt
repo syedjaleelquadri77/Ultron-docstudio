@@ -105,7 +105,7 @@ object NarrationTrackMuxer {
 
             val effectiveDurations = mutableListOf<Int>()
             var synthesizedScenes = 0
-            val pauseGapSamples = (TARGET_SAMPLE_RATE * if (preset == NarrationPreset.URDU_SOOTHING_JALEEL) 0.34f else 0.24f).toLong()
+            val pauseGapSamples = (TARGET_SAMPLE_RATE * if (preset.isJaleelUrdu()) 0.34f else 0.24f).toLong()
             val chapterTransitionSamples = (TARGET_SAMPLE_RATE * 0.85f).toLong()
 
             scenes.forEachIndexed { idx, scene ->

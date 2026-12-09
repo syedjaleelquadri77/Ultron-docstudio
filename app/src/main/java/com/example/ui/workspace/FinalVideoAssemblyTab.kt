@@ -36,22 +36,23 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MovieCreation
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -96,10 +97,12 @@ import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.EditingEffect
 import com.example.model.NarrationPreset
 import com.example.model.OutputFormat
 import com.example.model.TransitionMode
 import com.example.ui.theme.DisputedAmber
+import com.example.ui.theme.FuturisticGlassCard
 import com.example.ui.theme.VerifiedEmerald
 import com.example.viewmodel.ExportUiState
 import kotlinx.coroutines.launch
@@ -115,6 +118,7 @@ fun FinalVideoAssemblyTab(
     onUpdateSceneDuration: (DocumentaryScene, Int) -> Unit,
     onUpdateTransitionAndMotion: (DocumentaryScene, TransitionMode, CameraMotion) -> Unit,
     onApplyTransitionToAll: (TransitionMode) -> Unit,
+    onApplyEditingEffectToAll: (EditingEffect) -> Unit,
     onStitchFinalVideo: (List<DocumentaryScene>, VideoStitchOptions) -> Unit
 ) {
     val context = LocalContext.current
@@ -133,6 +137,7 @@ fun FinalVideoAssemblyTab(
     var selectedGrade by remember(project.id, project.colorGrade) {
         mutableStateOf(project.colorGradeEnum())
     }
+    var selectedMasterEffect by remember(project.id) { mutableStateOf<EditingEffect?>(null) }
     var selectedVoice by remember(project.id, project.narrationPreset) {
         mutableStateOf(project.narrationEnum())
     }
@@ -185,7 +190,8 @@ fun FinalVideoAssemblyTab(
         transitionDurationSec,
         selectedFormat,
         selectedGrade,
-        selectedVoice
+        selectedVoice,
+        selectedMasterEffect
     ) {
         VideoStitchOptions(
             includeIntroSlate = includeIntro,
@@ -196,7 +202,8 @@ fun FinalVideoAssemblyTab(
             transitionDurationSeconds = transitionDurationSec,
             overrideOutputFormat = selectedFormat,
             overrideColorGrade = selectedGrade,
-            overrideNarrationPreset = selectedVoice
+            overrideNarrationPreset = selectedVoice,
+            overrideEditingEffect = selectedMasterEffect
         )
     }
 
@@ -252,14 +259,7 @@ fun FinalVideoAssemblyTab(
     ) {
         // 1. CONNECTED FILMSTRIP HEADER CARD
         item(key = "stitcher_summary_card") {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+            FuturisticGlassCard(accentCyan = true, cornerRadius = 20.dp, contentPadding = 16.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -489,18 +489,10 @@ fun FinalVideoAssemblyTab(
                     }
                 }
             }
-        }
 
         // 2. SINGLE-VIDEO STITCH & MASTER RENDER CARD (PROMINENT ABOVE OR BELOW QUEUE)
         item(key = "master_stitch_settings_card") {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+            FuturisticGlassCard(cornerRadius = 20.dp, contentPadding = 16.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -583,6 +575,49 @@ fun FinalVideoAssemblyTab(
                     }
 
                     Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoFixHigh,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Master Cinematic Editing Effect",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedMasterEffect == null,
+                            onClick = { selectedMasterEffect = null },
+                            label = { Text("Per-Scene FX") },
+                            modifier = Modifier.testTag("final_fx_per_scene")
+                        )
+                        EditingEffect.entries.forEach { fx ->
+                            FilterChip(
+                                selected = selectedMasterEffect == fx,
+                                onClick = {
+                                    selectedMasterEffect = fx
+                                    if (!exportState.exporting) onApplyEditingEffectToAll(fx)
+                                },
+                                label = { Text(fx.displayName) },
+                                modifier = Modifier.testTag("final_fx_${fx.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
                     Text("Smooth Transition Blend Duration", style = MaterialTheme.typography.labelMedium)
                     Row(
                         modifier = Modifier
@@ -626,7 +661,7 @@ fun FinalVideoAssemblyTab(
                                     onClick = { auditionEngine.auditionVoice(selectedVoice) },
                                     modifier = Modifier.testTag("final_tab_audition_voice_button")
                                 ) {
-                                    Icon(Icons.Filled.VolumeUp, null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.AutoMirrored.Filled.VolumeUp, null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Test Voice", maxLines = 1, softWrap = false)
                                 }
@@ -867,7 +902,7 @@ fun FinalVideoAssemblyTab(
                                             .weight(1f)
                                             .testTag("open_external_player_button")
                                     ) {
-                                        Icon(Icons.Filled.OpenInNew, null, modifier = Modifier.size(16.dp))
+                                        Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("Open Player", maxLines = 1, softWrap = false)
                                     }
@@ -921,7 +956,6 @@ fun FinalVideoAssemblyTab(
                     }
                 }
             }
-        }
 
         // 3. INTERACTIVE SCENE CONNECTOR LIST (TOGGLE, REORDER, DURATION & TRANSITION PER SCENE)
         item(key = "scene_connector_section_header") {

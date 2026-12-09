@@ -27,11 +27,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,16 +57,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.GeminiAccountPrefs
 import com.example.ai.GeminiImageModelOption
 import com.example.media.DocumentaryAudioEngine
 import com.example.media.DocumentaryExportEngine
@@ -74,12 +79,19 @@ import com.example.model.CameraMotion
 import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.EditingEffect
 import com.example.model.HistoricalVisualStyle
 import com.example.model.NarrationPreset
 import com.example.model.OutputFormat
 import com.example.model.SoundscapePreset
 import com.example.model.TransitionMode
 import com.example.service.GeminiImageStudioUiState
+import com.example.ui.theme.AiEngineConnectionDialog
+import com.example.ui.theme.FuturisticGlassCard
+import com.example.ui.theme.FuturisticStatusChip
+import com.example.ui.theme.FuturisticStudioBackdrop
+import com.example.ui.theme.VerifiedContainer
+import com.example.ui.theme.VerifiedEmerald
 import com.example.viewmodel.ExportUiState
 import com.example.viewmodel.StoryboardCreatorUiState
 import java.io.File
@@ -105,6 +117,7 @@ fun DocumentaryWorkspaceScreen(
     onStitchFinalVideo: (List<DocumentaryScene>, VideoStitchOptions) -> Unit,
     onUpdateSceneDuration: (DocumentaryScene, Int) -> Unit,
     onApplyTransitionToAll: (TransitionMode) -> Unit,
+    onApplyEditingEffectToAll: (EditingEffect) -> Unit,
     onBuildStoryboardFromScript: (String, Int, TransitionMode?, Boolean) -> Unit,
     onGenerateMissingFrames: () -> Unit,
     onCancelStoryboardCreator: () -> Unit,
@@ -113,9 +126,12 @@ fun DocumentaryWorkspaceScreen(
     onGenerateGeminiImage: (String, HistoricalVisualStyle, OutputFormat, GeminiImageModelOption) -> Unit,
     onApplyGeminiImageToScene: (DocumentaryScene, String) -> Unit,
     onBatchGenerateMissingWithGemini: (GeminiImageModelOption, OutputFormat) -> Unit,
+    onGenerateGeminiChapterShortcut: (String, GeminiImageModelOption, OutputFormat) -> Unit,
+    onGenerateGeminiAllChaptersShortcut: (GeminiImageModelOption, OutputFormat) -> Unit,
     onCancelGeminiTask: () -> Unit,
     onDismissGeminiError: () -> Unit,
     onUpdateTransitionAndMotion: (DocumentaryScene, TransitionMode, CameraMotion) -> Unit,
+    onUpdateTransitionMotionEffect: (DocumentaryScene, TransitionMode, CameraMotion, EditingEffect) -> Unit,
     onMoveScene: (Int, Int) -> Unit,
     onDeleteScene: (DocumentaryScene) -> Unit,
     onRegenerateVisual: (DocumentaryScene) -> Unit,
@@ -126,7 +142,12 @@ fun DocumentaryWorkspaceScreen(
 ) {
     BackHandler(onBack = onBack)
 
+    val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
+    var geminiTargetSceneIndex by remember { mutableIntStateOf(0) }
+    var showAiEngineDialog by remember { mutableStateOf(false) }
+    var hasPersonalKey by remember(context) { mutableStateOf(GeminiAccountPrefs.hasPersonalApiKey(context)) }
+
     val tabs = listOf(
         "Cinema Preview",
         "Storyboard (${scenes.size})",
@@ -136,139 +157,193 @@ fun DocumentaryWorkspaceScreen(
         "Final Video"
     )
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = project?.title ?: "Loading Production...",
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (project != null) {
+    FuturisticStudioBackdrop {
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
                             Text(
-                                text = "${project.categoryEnum().displayName} • ${project.outputFormatEnum().ratioLabel} • ${project.durationMinutes}m",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                                text = project?.title ?: "Loading Production...",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            if (project != null) {
+                                Text(
+                                    text = "${project.categoryEnum().displayName} • ${project.outputFormatEnum().ratioLabel} • ${project.durationMinutes}m",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
                         }
-                    }
-                },
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.testTag("workspace_back_button")
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Studio")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
-                )
-            )
-        }
-    ) { innerPadding ->
-        if (project == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                ScrollableTabRow(
-                    selectedTabIndex = selectedTab,
-                    edgePadding = 12.dp,
-                    containerColor = MaterialTheme.colorScheme.background,
-                    contentColor = MaterialTheme.colorScheme.primary
-                ) {
-                    tabs.forEachIndexed { idx, label ->
-                        Tab(
-                            selected = selectedTab == idx,
-                            onClick = { selectedTab = idx },
-                            text = { Text(label, style = MaterialTheme.typography.labelLarge) },
-                            modifier = Modifier.testTag("workspace_tab_$idx")
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.testTag("workspace_back_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Studio")
+                        }
+                    },
+                    actions = {
+                        FuturisticStatusChip(
+                            label = if (hasPersonalKey) "Gemini Key" else "AI Logic",
+                            accentColor = if (hasPersonalKey) VerifiedEmerald else MaterialTheme.colorScheme.secondary,
+                            containerColor = if (hasPersonalKey) VerifiedContainer else MaterialTheme.colorScheme.secondaryContainer,
+                            onClick = { showAiEngineDialog = true },
+                            modifier = Modifier
+                                .padding(end = 10.dp)
+                                .testTag("workspace_ai_engine_chip")
                         )
-                    }
-                }
-
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.88f)
+                    )
+                )
+            }
+        ) { innerPadding ->
+            if (project == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .widthIn(max = 800.dp)
-                        .align(Alignment.CenterHorizontally)
+                        .padding(innerPadding),
+                    contentAlignment = Alignment.Center
                 ) {
-                    when (selectedTab) {
-                        0 -> CinemaAndExportTab(
-                            project = project,
-                            scenes = scenes,
-                            exportState = exportState,
-                            onUpdateSettings = onUpdateSettings,
-                            onExportDocumentary = onExportDocumentary,
-                            onOpenFinalVideoTab = { selectedTab = 5 }
-                        )
-                        1 -> StoryboardTabContent(
-                            project = project,
-                            scenes = scenes,
-                            storyboardCreatorState = storyboardCreatorState,
-                            busySceneIds = busySceneIds,
-                            sceneErrors = sceneErrors,
-                            onSyncFullScriptVoiceover = onSyncFullScriptVoiceover,
-                            onBuildStoryboardFromScript = onBuildStoryboardFromScript,
-                            onGenerateMissingFrames = onGenerateMissingFrames,
-                            onCancelStoryboardCreator = onCancelStoryboardCreator,
-                            onDismissStoryboardError = onDismissStoryboardError,
-                            onUpdateTransitionAndMotion = onUpdateTransitionAndMotion,
-                            onMoveScene = onMoveScene,
-                            onDeleteScene = onDeleteScene,
-                            onRegenerateVisual = onRegenerateVisual,
-                            onSaveCustomSceneImage = onSaveCustomSceneImage,
-                            onReviseWithAi = onReviseWithAi,
-                            onSaveManualEdit = onSaveManualEdit
-                        )
-                        2 -> GeminiImageStudioTab(
-                            project = project,
-                            scenes = scenes,
-                            userEmail = userEmail,
-                            geminiState = geminiImageState,
-                            onSwitchGoogleAccount = onSwitchGoogleAccount,
-                            onDraftPromptFromScript = onDraftGeminiPrompt,
-                            onGenerateGeminiImage = onGenerateGeminiImage,
-                            onApplyImageToScene = onApplyGeminiImageToScene,
-                            onBatchGenerateMissingWithGemini = onBatchGenerateMissingWithGemini,
-                            onCancelGeminiTask = onCancelGeminiTask,
-                            onDismissGeminiError = onDismissGeminiError
-                        )
-                        3 -> ResearchSourcesTabContent(project = project)
-                        4 -> QualityControlTabContent(
-                            project = project,
-                            qcRunning = qcRunning,
-                            onRerunAudit = onRerunQcAudit
-                        )
-                        5 -> FinalVideoAssemblyTab(
-                            project = project,
-                            scenes = scenes,
-                            exportState = exportState,
-                            onMoveScene = onMoveScene,
-                            onUpdateSceneDuration = onUpdateSceneDuration,
-                            onUpdateTransitionAndMotion = onUpdateTransitionAndMotion,
-                            onApplyTransitionToAll = onApplyTransitionToAll,
-                            onStitchFinalVideo = onStitchFinalVideo
-                        )
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    ScrollableTabRow(
+                        selectedTabIndex = selectedTab,
+                        edgePadding = 12.dp,
+                        containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.85f),
+                        contentColor = MaterialTheme.colorScheme.secondary
+                    ) {
+                        tabs.forEachIndexed { idx, label ->
+                            Tab(
+                                selected = selectedTab == idx,
+                                onClick = { selectedTab = idx },
+                                text = { Text(label, style = MaterialTheme.typography.labelLarge) },
+                                modifier = Modifier.testTag("workspace_tab_$idx")
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 800.dp)
+                            .align(Alignment.CenterHorizontally)
+                    ) {
+                        when (selectedTab) {
+                            0 -> CinemaAndExportTab(
+                                project = project,
+                                scenes = scenes,
+                                exportState = exportState,
+                                onUpdateSettings = onUpdateSettings,
+                                onApplyEditingEffectToAll = onApplyEditingEffectToAll,
+                                onOpenGeminiStudioTab = { selectedTab = 2 },
+                                onGenerateGeminiAllChaptersShortcut = {
+                                    onGenerateGeminiAllChaptersShortcut(
+                                        GeminiAccountPrefs.getPreferredImageModel(context),
+                                        project.outputFormatEnum()
+                                    )
+                                },
+                                onExportDocumentary = onExportDocumentary,
+                                onOpenFinalVideoTab = { selectedTab = 5 }
+                            )
+                            1 -> StoryboardTabContent(
+                                project = project,
+                                scenes = scenes,
+                                storyboardCreatorState = storyboardCreatorState,
+                                geminiImageState = geminiImageState,
+                                busySceneIds = busySceneIds,
+                                sceneErrors = sceneErrors,
+                                onSyncFullScriptVoiceover = onSyncFullScriptVoiceover,
+                                onBuildStoryboardFromScript = onBuildStoryboardFromScript,
+                                onGenerateMissingFrames = onGenerateMissingFrames,
+                                onCancelStoryboardCreator = onCancelStoryboardCreator,
+                                onDismissStoryboardError = onDismissStoryboardError,
+                                onUpdateTransitionMotionEffect = onUpdateTransitionMotionEffect,
+                                onGenerateGeminiChapterShortcut = { chapterTitle ->
+                                    onGenerateGeminiChapterShortcut(
+                                        chapterTitle,
+                                        GeminiAccountPrefs.getPreferredImageModel(context),
+                                        project.outputFormatEnum()
+                                    )
+                                },
+                                onGenerateGeminiAllChaptersShortcut = {
+                                    onGenerateGeminiAllChaptersShortcut(
+                                        GeminiAccountPrefs.getPreferredImageModel(context),
+                                        project.outputFormatEnum()
+                                    )
+                                },
+                                onOpenGeminiStudioForScene = { sceneIdx ->
+                                    geminiTargetSceneIndex = sceneIdx
+                                    selectedTab = 2
+                                },
+                                onCancelGeminiTask = onCancelGeminiTask,
+                                onMoveScene = onMoveScene,
+                                onDeleteScene = onDeleteScene,
+                                onRegenerateVisual = onRegenerateVisual,
+                                onSaveCustomSceneImage = onSaveCustomSceneImage,
+                                onReviseWithAi = onReviseWithAi,
+                                onSaveManualEdit = onSaveManualEdit
+                            )
+                            2 -> GeminiImageStudioTab(
+                                project = project,
+                                scenes = scenes,
+                                userEmail = userEmail,
+                                geminiState = geminiImageState,
+                                initialSceneIndex = geminiTargetSceneIndex,
+                                onSwitchGoogleAccount = onSwitchGoogleAccount,
+                                onDraftPromptFromScript = onDraftGeminiPrompt,
+                                onGenerateGeminiImage = onGenerateGeminiImage,
+                                onApplyImageToScene = onApplyGeminiImageToScene,
+                                onBatchGenerateMissingWithGemini = onBatchGenerateMissingWithGemini,
+                                onGenerateGeminiChapterShortcut = onGenerateGeminiChapterShortcut,
+                                onGenerateGeminiAllChaptersShortcut = onGenerateGeminiAllChaptersShortcut,
+                                onCancelGeminiTask = onCancelGeminiTask,
+                                onDismissGeminiError = onDismissGeminiError
+                            )
+                            3 -> ResearchSourcesTabContent(project = project)
+                            4 -> QualityControlTabContent(
+                                project = project,
+                                qcRunning = qcRunning,
+                                onRerunAudit = onRerunQcAudit
+                            )
+                            5 -> FinalVideoAssemblyTab(
+                                project = project,
+                                scenes = scenes,
+                                exportState = exportState,
+                                onMoveScene = onMoveScene,
+                                onUpdateSceneDuration = onUpdateSceneDuration,
+                                onUpdateTransitionAndMotion = onUpdateTransitionAndMotion,
+                                onApplyTransitionToAll = onApplyTransitionToAll,
+                                onApplyEditingEffectToAll = onApplyEditingEffectToAll,
+                                onStitchFinalVideo = onStitchFinalVideo
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showAiEngineDialog) {
+        AiEngineConnectionDialog(
+            userEmail = userEmail,
+            onDismiss = { showAiEngineDialog = false },
+            onKeyUpdated = { connected -> hasPersonalKey = connected },
+            onSwitchGoogleAccount = onSwitchGoogleAccount
+        )
     }
 }
 
@@ -278,6 +353,9 @@ private fun CinemaAndExportTab(
     scenes: List<DocumentaryScene>,
     exportState: ExportUiState,
     onUpdateSettings: (ColorGradePreset?, SoundscapePreset?, NarrationPreset?) -> Unit,
+    onApplyEditingEffectToAll: (EditingEffect) -> Unit,
+    onOpenGeminiStudioTab: () -> Unit,
+    onGenerateGeminiAllChaptersShortcut: () -> Unit,
     onExportDocumentary: () -> Unit,
     onOpenFinalVideoTab: () -> Unit
 ) {
@@ -285,6 +363,14 @@ private fun CinemaAndExportTab(
     val voiceAudition = remember(context) { DocumentaryAudioEngine(context) }
     DisposableEffect(voiceAudition) {
         onDispose { voiceAudition.release() }
+    }
+
+    val uniformEditingEffect = remember(scenes) {
+        val first = scenes.firstOrNull()?.editingEffect()
+        if (first != null && scenes.all { it.editingEffect() == first }) first else null
+    }
+    val chapterCount = remember(scenes) {
+        scenes.map { it.chapterTitle.ifBlank { "Chapter 1" } }.distinct().size
     }
 
     LazyColumn(
@@ -296,85 +382,166 @@ private fun CinemaAndExportTab(
             CinemaPreviewPlayer(project = project, scenes = scenes)
         }
 
-        // LIVE POST-PRODUCTION SUITE CONTROLS
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text(
-                        text = "LIVE POST-PRODUCTION GRADING & AUDIO",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.height(8.dp))
-
-                    Text("Color Grading LUT", style = MaterialTheme.typography.labelMedium)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ColorGradePreset.entries.forEach { grade ->
-                            FilterChip(
-                                selected = project.colorGradeEnum() == grade,
-                                onClick = { onUpdateSettings(grade, null, null) },
-                                label = { Text(grade.displayName) }
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
+        // QUICK SHORTCUT: GEMINI CHAPTER VISUALS
+        if (scenes.isNotEmpty()) {
+            item {
+                FuturisticGlassCard(accentCyan = true, cornerRadius = 18.dp, contentPadding = 14.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("Narration Voice Preset (Free Urdu Jaleel, Hindi & English Male)", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                        TextButton(
-                            onClick = { voiceAudition.auditionVoice(project.narrationEnum()) },
-                            modifier = Modifier.testTag("workspace_audition_voice_button")
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "GEMINI CHAPTER ART SHORTCUT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = "Generate & apply script-matched Gemini images across all $chapterCount chapters.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenGeminiStudioTab,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Filled.VolumeUp, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Test Voice", maxLines = 1, softWrap = false)
+                            Text("Chapter Studio", maxLines = 1, softWrap = false)
+                        }
+                        Button(
+                            onClick = onGenerateGeminiAllChaptersShortcut,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .testTag("cinema_tab_gemini_all_chapters_shortcut")
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Apply All Chapters", maxLines = 1, softWrap = false)
                         }
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        NarrationPreset.entries.forEach { preset ->
-                            FilterChip(
-                                selected = project.narrationEnum() == preset,
-                                onClick = { onUpdateSettings(null, null, preset) },
-                                label = { Text(preset.displayName) }
-                            )
-                        }
-                    }
+                }
+            }
+        }
 
-                    Spacer(Modifier.height(8.dp))
-                    Text("Ambient Score & Sound Design", style = MaterialTheme.typography.labelMedium)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // LIVE POST-PRODUCTION SUITE CONTROLS (LUT, EDITING EFFECTS, VOICE & SCORE)
+        item {
+            FuturisticGlassCard(cornerRadius = 18.dp, contentPadding = 15.dp) {
+                Text(
+                    text = "LIVE POST-PRODUCTION GRADING, EFFECTS & AUDIO",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoFixHigh,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Cinematic Editing Effects (Live & Export)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    EditingEffect.entries.forEach { fx ->
+                        FilterChip(
+                            selected = uniformEditingEffect == fx,
+                            onClick = { onApplyEditingEffectToAll(fx) },
+                            label = { Text(fx.displayName) },
+                            modifier = Modifier.testTag("cinema_fx_${fx.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Text("Color Grading LUT", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ColorGradePreset.entries.forEach { grade ->
+                        FilterChip(
+                            selected = project.colorGradeEnum() == grade,
+                            onClick = { onUpdateSettings(grade, null, null) },
+                            label = { Text(grade.displayName) }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Narration Voice Preset (Free Urdu Jaleel, Hindi & English Male)", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = { voiceAudition.auditionVoice(project.narrationEnum()) },
+                        modifier = Modifier.testTag("workspace_audition_voice_button")
                     ) {
-                        SoundscapePreset.entries.forEach { sc ->
-                            FilterChip(
-                                selected = project.soundscapeEnum() == sc,
-                                onClick = { onUpdateSettings(null, sc, null) },
-                                label = { Text(sc.displayName) }
-                            )
-                        }
+                        Icon(Icons.AutoMirrored.Filled.VolumeUp, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Test Voice", maxLines = 1, softWrap = false)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    NarrationPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = project.narrationEnum() == preset,
+                            onClick = { onUpdateSettings(null, null, preset) },
+                            label = { Text(preset.displayName) }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Text("Ambient Score & Sound Design", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SoundscapePreset.entries.forEach { sc ->
+                        FilterChip(
+                            selected = project.soundscapeEnum() == sc,
+                            onClick = { onUpdateSettings(null, sc, null) },
+                            label = { Text(sc.displayName) }
+                        )
                     }
                 }
             }
@@ -382,26 +549,19 @@ private fun CinemaAndExportTab(
 
         // RENDER & EXPORT FINAL DOCUMENTARY PACKAGE
         item {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "FINAL VIDEO RENDER & EXPORT PACKAGE",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Renders an edited H.264 MP4 with opening title slate, Ken Burns motion, color grade LUT, reconstruction badges, burned-in subtitles, and closing sources roll, plus .SRT & Screenplay files.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.height(12.dp))
+            FuturisticGlassCard(cornerRadius = 18.dp, contentPadding = 16.dp) {
+                Text(
+                    text = "FINAL VIDEO RENDER & EXPORT PACKAGE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Renders an edited H.264 MP4 with opening title slate, Ken Burns motion, color grade LUT, cinematic editing effects, reconstruction badges, burned-in subtitles, and closing sources roll, plus .SRT & Screenplay files.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
 
                     if (exportState.exporting) {
                         LinearProgressIndicator(
@@ -506,7 +666,6 @@ private fun CinemaAndExportTab(
             }
         }
     }
-}
 
 private fun shareFile(context: Context, file: File, mimeType: String, chooserTitle: String) {
     try {

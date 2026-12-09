@@ -40,6 +40,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -50,7 +52,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HistoryEdu
-import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PermMedia
@@ -58,7 +60,6 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -101,6 +102,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ai.PersonalGeminiClient
 import com.example.ai.ScriptProductionSuggestion
 import com.example.media.DocumentaryAudioEngine
 import com.example.model.ColorGradePreset
@@ -110,6 +112,9 @@ import com.example.model.OutputFormat
 import com.example.model.ProductionProgress
 import com.example.model.ProductionStage
 import com.example.model.SoundscapePreset
+import com.example.ui.theme.FuturisticGlassCard
+import com.example.ui.theme.FuturisticStatusChip
+import com.example.ui.theme.VerifiedContainer
 import com.example.ui.theme.VerifiedEmerald
 import com.example.viewmodel.CreationDraft
 import kotlin.math.roundToInt
@@ -122,6 +127,8 @@ fun CreateDocumentaryScreen(
     scriptSuggestion: ScriptProductionSuggestion? = null,
     autoSuggestEnabled: Boolean = true,
     aiSuggesting: Boolean = false,
+    hasPersonalGeminiKey: Boolean = false,
+    onOpenAiEngineSettings: () -> Unit = {},
     onToggleAutoSuggest: (Boolean) -> Unit = {},
     onApplyScriptSuggestion: (ScriptProductionSuggestion) -> Unit = {},
     onRunAiAutoSuggest: () -> Unit = {},
@@ -220,9 +227,12 @@ fun CreateDocumentaryScreen(
                 .align(Alignment.TopCenter),
             contentPadding = PaddingValues(bottom = 120.dp)
         ) {
-            // 1. CINEMA HERO HEADER
+            // 1. FUTURISTIC CINEMA HERO HEADER
             item {
-                StudioHeroBanner()
+                StudioHeroBanner(
+                    hasPersonalGeminiKey = hasPersonalGeminiKey,
+                    onOpenAiEngineSettings = onOpenAiEngineSettings
+                )
             }
 
             // 2. TOPIC, TRANSCRIPT & REFERENCE MATERIALS
@@ -399,7 +409,7 @@ fun CreateDocumentaryScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
-                                            Icons.Filled.MenuBook,
+                                            Icons.AutoMirrored.Filled.MenuBook,
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.secondary,
                                             modifier = Modifier.size(15.dp)
@@ -512,7 +522,7 @@ fun CreateDocumentaryScreen(
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier.testTag("create_test_voice_button")
                         ) {
-                            Icon(Icons.Filled.VolumeUp, contentDescription = "Test voice", modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Test voice", modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Test Voice", maxLines = 1, softWrap = false)
                         }
@@ -873,13 +883,63 @@ fun CreateDocumentaryScreen(
             )
         }
 
-        // PRODUCTION ERROR DIALOG
+        // PRODUCTION ERROR DIALOG WITH 1-TAP APP CHECK RECOVERY
         if (!productionProgress.errorMessage.isNullOrBlank()) {
+            val errMsg = productionProgress.errorMessage
+            val isAppCheck = PersonalGeminiClient.isAppCheckMessage(errMsg)
             AlertDialog(
                 onDismissRequest = onDismissError,
+                containerColor = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(22.dp),
                 title = { Text("Production Interrupted") },
-                text = { Text(productionProgress.errorMessage) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(errMsg, style = MaterialTheme.typography.bodyMedium)
+                        if (isAppCheck) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Quick Fix: Tap \"Connect Gemini Key\" below to link your free Google AI Studio key once. All AI stages will run smoothly on this phone with zero App Check blocks.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                },
                 confirmButton = {
+                    if (isAppCheck) {
+                        Button(
+                            onClick = {
+                                onDismissError()
+                                onOpenAiEngineSettings()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.secondary,
+                                contentColor = MaterialTheme.colorScheme.onSecondary
+                            ),
+                            modifier = Modifier.testTag("error_dialog_connect_gemini_key_button")
+                        ) {
+                            Icon(Icons.Filled.Key, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Connect Gemini Key", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                onDismissError()
+                                startProductionWithNotificationCheck()
+                            }
+                        ) {
+                            Text("Retry")
+                        }
+                    }
+                },
+                dismissButton = {
                     TextButton(onClick = onDismissError) {
                         Text("Dismiss")
                     }
@@ -890,18 +950,24 @@ fun CreateDocumentaryScreen(
 }
 
 @Composable
-private fun StudioHeroBanner() {
+private fun StudioHeroBanner(
+    hasPersonalGeminiKey: Boolean,
+    onOpenAiEngineSettings: () -> Unit
+) {
+    val heroBorder = Brush.linearGradient(
+        listOf(
+            MaterialTheme.colorScheme.secondary.copy(alpha = 0.72f),
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+            MaterialTheme.colorScheme.secondary.copy(alpha = 0.32f)
+        )
+    )
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(210.dp)
+            .height(226.dp)
             .padding(horizontal = 16.dp, vertical = 12.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                RoundedCornerShape(20.dp)
-            )
+            .clip(RoundedCornerShape(24.dp))
+            .border(1.2.dp, heroBorder, RoundedCornerShape(24.dp))
     ) {
         Image(
             painter = painterResource(id = R.drawable.img_studio_hero_1796332836358),
@@ -914,36 +980,51 @@ private fun StudioHeroBanner() {
                 .fillMaxSize()
                 .background(
                     Brush.horizontalGradient(
-                        0.0f to Color(0xEE0B0E14),
-                        0.68f to Color(0xBB0B0E14),
-                        1.0f to Color(0x440B0E14)
+                        0.0f to Color(0xF0060911),
+                        0.64f to Color(0xC8091020),
+                        1.0f to Color(0x52060911)
                     )
                 )
         )
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(20.dp),
-            verticalArrangement = Arrangement.Center
+                .padding(18.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "ULTRON AI • DOCUMENTARY MODE",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "AI Documentary\nProduction Studio",
-                style = MaterialTheme.typography.headlineLarge,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "Fact-checked history, period visuals, multilingual narration & cinema export.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.fillMaxWidth(0.78f)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FuturisticStatusChip(
+                    label = "QUANTUM STUDIO • v1.6",
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f)
+                )
+                FuturisticStatusChip(
+                    label = if (hasPersonalGeminiKey) "Gemini Key Ready" else "Connect AI Key",
+                    accentColor = if (hasPersonalGeminiKey) VerifiedEmerald else MaterialTheme.colorScheme.secondary,
+                    containerColor = if (hasPersonalGeminiKey) VerifiedContainer.copy(alpha = 0.9f)
+                    else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f),
+                    onClick = onOpenAiEngineSettings,
+                    modifier = Modifier.testTag("hero_ai_engine_chip")
+                )
+            }
+            Column {
+                Text(
+                    text = "AI Documentary\nCinema Studio",
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Verified history, chapter Gemini art shortcuts, Urdu Jaleel & male voiceovers, cinematic editing FX & MP4 mastering.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth(0.92f)
+                )
+            }
         }
     }
 }
@@ -1137,41 +1218,40 @@ private fun StudioSectionCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     content: @Composable () -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(18.dp),
-        tonalElevation = 2.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 7.dp)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
+    FuturisticGlassCard(
+        cornerRadius = 20.dp,
+        contentPadding = 16.dp,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                        RoundedCornerShape(11.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(19.dp))
             }
-            Spacer(Modifier.height(14.dp))
-            content()
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
+        Spacer(Modifier.height(14.dp))
+        content()
     }
 }
 

@@ -1,6 +1,8 @@
 package com.example
 
 import com.example.ai.DocumentaryAiService
+import com.example.ai.GeminiImageModelOption
+import com.example.ai.PersonalGeminiClient
 import com.example.ai.ScriptAutoSuggestEngine
 import com.example.ai.ScriptVoiceoverAutomationEngine
 import com.example.media.DocumentaryExportEngine
@@ -16,6 +18,7 @@ import com.example.model.ColorGradePreset
 import com.example.model.DocumentaryCategory
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.EditingEffect
 import com.example.model.HistoricalVisualStyle
 import com.example.model.NarrationPreset
 import com.example.model.OutputFormat
@@ -470,5 +473,103 @@ class ExampleUnitTest {
         val endSub = DocumentaryExportEngine.selectSubtitleSliceForProgress(longUrduCaption, 0.90f)
         assertTrue(startSub.startsWith("آٹھویں صدی"))
         assertTrue(endSub.contains("جدید ریاضی"))
+    }
+
+    @Test
+    fun editingEffects_encodeAndDecodeWithinFirestoreLimitAcrossAllCombinations() {
+        for (transition in TransitionMode.entries) {
+            for (motion in CameraMotion.entries) {
+                for (effect in EditingEffect.entries) {
+                    val encoded = DocumentaryScene.encodeTransitionAndMotion(transition, motion, effect)
+                    assertTrue(
+                        "Encoded transitionStyle '$encoded' exceeded Firestore 60-char rule",
+                        encoded.length <= 60
+                    )
+                    val scene = DocumentaryScene(orderIndex = 0, transitionStyle = encoded)
+                    assertEquals(transition, scene.transitionMode())
+                    assertEquals(motion, scene.cameraMotion())
+                    assertEquals(effect, scene.editingEffect())
+                }
+            }
+        }
+        // Backward compatibility with legacy 2-part encoding
+        val legacy = DocumentaryScene(orderIndex = 1, transitionStyle = "MAP_WIPE|PAN_LEFT")
+        assertEquals(TransitionMode.MAP_WIPE, legacy.transitionMode())
+        assertEquals(CameraMotion.PAN_LEFT, legacy.cameraMotion())
+        assertEquals(EditingEffect.NONE, legacy.editingEffect())
+    }
+
+    @Test
+    fun geminiImageModelsAndQuotaDetection_detectFreeTierLimitZeroAndNeverUseDeprecatedModels() {
+        val exactUserError = "Google Gemini Image failed: Connected Gemini Key error (429): " +
+            "You exceeded your current quota, please check your plan and billing details. " +
+            "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, " +
+            "limit: 0, model: gemini-nano-banana-2.1"
+        assertTrue(PersonalGeminiClient.isQuotaLimitZeroMessage(exactUserError))
+        assertTrue(PersonalGeminiClient.isQuotaOrBillingError(RuntimeException(exactUserError)))
+
+        val cleanMsg = PersonalGeminiClient.formatCleanQuotaError(exactUserError)
+        assertTrue(cleanMsg.contains("Free Tier"))
+        assertTrue(cleanMsg.length < 240)
+
+        assertTrue(PersonalGeminiClient.isAppCheckMessage("Firebase App Check token is invalid."))
+        assertTrue(PersonalGeminiClient.isAppCheckError(IllegalStateException("App Check token rejected (403)")))
+
+        val modelIds = GeminiImageModelOption.entries.map { it.modelId }
+        assertTrue("gemini-nano-banana-2.1" in modelIds)
+        assertTrue("gemini-3.1-flash-lite-image" in modelIds)
+        assertTrue("gemini-3-pro-image" in modelIds)
+        assertTrue(modelIds.none { it.contains("gemini-3.1-flash-image") || it.contains("2.5") || it.contains("2.0") })
+
+        val fallback = GeminiImageModelOption.NANO_BANANA_2_1.fallbackOrder().map { it.modelId }
+        assertEquals(
+            listOf("gemini-nano-banana-2.1", "gemini-3.1-flash-lite-image", "gemini-3-pro-image"),
+            fallback
+        )
+    }
+
+    @Test
+    fun jaleelMaleUrduVoice_outranksFemaleCfnCalibratesPitchAndNormalizesHighProficiencyUrdu() {
+        val jaleelDeep = NarrationPreset.URDU_MALE_JALEEL_DEEP
+        val jaleelSmooth = NarrationPreset.URDU_SOOTHING_JALEEL
+        assertTrue(jaleelDeep.isMale && jaleelDeep.isUrdu() && jaleelDeep.isJaleelUrdu())
+        assertTrue(jaleelDeep in NarrationPreset.urduMalePresets)
+        assertTrue(jaleelSmooth in NarrationPreset.urduMalePresets)
+
+        // Genuine Urdu male network voice MUST outrank a local female (cfn / urf) Urdu voice
+        val maleNetworkScore = TtsMaleVoiceSelector.scoreVoiceNameForPreset(
+            voiceNameRaw = "ur-pk-x-urm-network",
+            voiceCountryRaw = "PK",
+            quality = 400,
+            requiresNetwork = true,
+            preset = jaleelDeep
+        )
+        val femaleLocalCfnScore = TtsMaleVoiceSelector.scoreVoiceNameForPreset(
+            voiceNameRaw = "ur-pk-x-cfn-local",
+            voiceCountryRaw = "PK",
+            quality = 400,
+            requiresNetwork = false,
+            preset = jaleelDeep
+        )
+        assertTrue(
+            "Expected Urdu male network voice ($maleNetworkScore) to strictly outrank local female cfn ($femaleLocalCfnScore)",
+            maleNetworkScore > femaleLocalCfnScore + 300
+        )
+
+        // Pitch calibration guarantees genuine male register even if device only has a female Urdu TTS voice
+        val nativeMalePitch = TtsMaleVoiceSelector.computeTunedPitch(jaleelDeep, "ur-pk-x-urm-local")
+        val femaleFallbackPitch = TtsMaleVoiceSelector.computeTunedPitch(jaleelDeep, "ur-pk-x-cfn-local")
+        assertEquals(0.76f, nativeMalePitch, 0.01f)
+        assertTrue("Expected deep male fallback pitch <= 0.65f, got $femaleFallbackPitch", femaleFallbackPitch <= 0.65f)
+
+        // Maximum-proficiency Urdu Nastaliq orthography, numerals, Hijri/CE years, and punctuation normalization
+        val rawFrequentUrdu = "Chapter 1: ۱۲۹۶ء اور ۶۹۵ھ میں سلطان علاؤالدین خلجي كے عهد میں 80 km تک تجارت پھيلي، كيا يہ سچ ہے?"
+        val normalized = NarrationPronunciationNormalizer.normalizeForSpeech(rawFrequentUrdu, jaleelDeep)
+        assertTrue("Should convert Chapter 1 to Urdu باب 1: $normalized", normalized.contains("باب 1"))
+        assertTrue("Should normalize Eastern digits + CE marker: $normalized", normalized.contains("1296 عیسوی"))
+        assertTrue("Should normalize Hijri marker: $normalized", normalized.contains("695 ہجری"))
+        assertTrue("Should convert Arabic ك/ي to Urdu ک/ی: $normalized", !normalized.contains('\u0643') && !normalized.contains('\u064A'))
+        assertTrue("Should convert km to کلومیٹر: $normalized", normalized.contains("80 کلومیٹر"))
+        assertTrue("Should convert ? to Urdu ؟: $normalized", normalized.contains("؟"))
     }
 }

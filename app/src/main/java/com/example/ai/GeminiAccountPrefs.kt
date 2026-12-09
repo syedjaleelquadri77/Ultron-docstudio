@@ -12,11 +12,23 @@ enum class GeminiImageModelOption(
         displayName = "Nano Banana 2.1 (Fast)",
         subtitle = "Fast, crisp historical & documentary image generation"
     ),
+    NANO_BANANA_2_LITE(
+        modelId = "gemini-3.1-flash-lite-image",
+        displayName = "Nano Banana 2 Lite (Lightest)",
+        subtitle = "Ultra-low latency, lightweight Gemini image synthesis"
+    ),
     GEMINI_3_PRO_IMAGE(
         modelId = "gemini-3-pro-image",
         displayName = "Gemini 3 Pro Image (Cinema)",
         subtitle = "High-detail cinematic framing & archival fidelity"
     );
+
+    fun fallbackOrder(): List<GeminiImageModelOption> = listOf(
+        this,
+        NANO_BANANA_2_LITE,
+        NANO_BANANA_2_1,
+        GEMINI_3_PRO_IMAGE
+    ).distinct()
 
     companion object {
         fun fromModelId(id: String?): GeminiImageModelOption =

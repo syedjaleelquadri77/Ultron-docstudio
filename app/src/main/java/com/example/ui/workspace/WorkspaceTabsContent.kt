@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,10 +29,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BurstMode
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -39,7 +43,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MovieFilter
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
@@ -48,6 +51,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -73,6 +77,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.ai.DocumentaryAiService
@@ -82,11 +87,14 @@ import com.example.media.SceneImageEditSpec
 import com.example.model.CameraMotion
 import com.example.model.DocumentaryProject
 import com.example.model.DocumentaryScene
+import com.example.model.EditingEffect
 import com.example.model.TransitionMode
+import com.example.service.GeminiImageStudioUiState
 import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.DisputedAmber
 import com.example.ui.theme.DisputedContainer
 import com.example.ui.theme.DocumentaryCrimson
+import com.example.ui.theme.FuturisticGlassCard
 import com.example.ui.theme.VerifiedContainer
 import com.example.ui.theme.VerifiedEmerald
 import com.example.viewmodel.StoryboardCreatorUiState
@@ -103,6 +111,7 @@ fun StoryboardTabContent(
     project: DocumentaryProject,
     scenes: List<DocumentaryScene>,
     storyboardCreatorState: StoryboardCreatorUiState,
+    geminiImageState: GeminiImageStudioUiState,
     busySceneIds: Set<String>,
     sceneErrors: Map<String, String>,
     onSyncFullScriptVoiceover: () -> Unit,
@@ -110,7 +119,11 @@ fun StoryboardTabContent(
     onGenerateMissingFrames: () -> Unit,
     onCancelStoryboardCreator: () -> Unit,
     onDismissStoryboardError: () -> Unit,
-    onUpdateTransitionAndMotion: (DocumentaryScene, TransitionMode, CameraMotion) -> Unit,
+    onUpdateTransitionMotionEffect: (DocumentaryScene, TransitionMode, CameraMotion, EditingEffect) -> Unit,
+    onGenerateGeminiChapterShortcut: (String) -> Unit,
+    onGenerateGeminiAllChaptersShortcut: () -> Unit,
+    onOpenGeminiStudioForScene: (Int) -> Unit,
+    onCancelGeminiTask: () -> Unit,
     onMoveScene: (Int, Int) -> Unit,
     onDeleteScene: (DocumentaryScene) -> Unit,
     onRegenerateVisual: (DocumentaryScene) -> Unit,
@@ -178,22 +191,170 @@ fun StoryboardTabContent(
         }
     }
 
+    val chapterGroups = remember(scenes) {
+        scenes.groupBy { it.chapterTitle.ifBlank { "Chapter 1" } }
+            .entries
+            .map { (title, chScenes) ->
+                val ready = chScenes.count { it.localImagePath.isNotBlank() && File(it.localImagePath).exists() }
+                Triple(title, chScenes.size, ready)
+            }
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
         modifier = Modifier.fillMaxSize()
     ) {
+        // 0. GEMINI PER-CHAPTER IMAGE CREATION & AUTO-APPLY SHORTCUT CARD
+        if (chapterGroups.isNotEmpty()) {
+            item(key = "gemini_chapter_shortcuts_panel") {
+                FuturisticGlassCard(
+                    accentCyan = true,
+                    cornerRadius = 20.dp,
+                    contentPadding = 14.dp,
+                    modifier = Modifier.testTag("gemini_chapter_shortcut_card")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Bolt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "GEMINI CHAPTER ART SHORTCUT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = "1-tap Gemini image creation & auto-apply per chapter from your script",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (geminiImageState.batchRunning || geminiImageState.generating) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = {
+                                if (geminiImageState.batchRunning) geminiImageState.batchProgress.coerceIn(0.05f, 1f)
+                                else 0.55f
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(7.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = geminiImageState.statusText.ifBlank { "Generating chapter visuals with Gemini..." },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onCancelGeminiTask) {
+                                Text("Cancel", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    } else {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            chapterGroups.forEachIndexed { chIdx, (chapterTitle, totalInCh, readyInCh) ->
+                                val allReady = readyInCh >= totalInCh
+                                Surface(
+                                    color = if (allReady) VerifiedContainer.copy(alpha = 0.65f)
+                                    else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .border(
+                                            1.dp,
+                                            if (allReady) VerifiedEmerald.copy(alpha = 0.55f)
+                                            else MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f),
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { onGenerateGeminiChapterShortcut(chapterTitle) }
+                                        .testTag("shortcut_gemini_chapter_$chIdx")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (allReady) Icons.Filled.CheckCircle else Icons.Filled.AutoAwesome,
+                                            contentDescription = "Generate Gemini art for $chapterTitle",
+                                            tint = if (allReady) VerifiedEmerald else MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Column {
+                                            Text(
+                                                text = chapterTitle,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (allReady) "$readyInCh/$totalInCh ready • Tap to refresh" else "$readyInCh/$totalInCh • Tap to create & apply",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (allReady) VerifiedEmerald else MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = onGenerateGeminiAllChaptersShortcut,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.secondary,
+                                contentColor = MaterialTheme.colorScheme.onSecondary
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .testTag("shortcut_gemini_all_chapters_button")
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = "CREATE & APPLY ALL ${chapterGroups.size} CHAPTERS (GEMINI)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // AI SCRIPT-TO-STORYBOARD CREATOR PANEL
         item(key = "ai_storyboard_creator_panel") {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
-                    .testTag("ai_storyboard_creator_card")
+            FuturisticGlassCard(
+                cornerRadius = 18.dp,
+                contentPadding = 14.dp,
+                modifier = Modifier.testTag("ai_storyboard_creator_card")
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -505,7 +666,6 @@ fun StoryboardTabContent(
                     }
                 }
             }
-        }
 
         itemsIndexed(scenes, key = { idx, s -> s.id.ifBlank { "idx_$idx" } }) { idx, scene ->
             val isBusy = scene.id in busySceneIds
@@ -514,15 +674,11 @@ fun StoryboardTabContent(
                 scene.localImagePath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
             }
 
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-                    .testTag("scene_card_${scene.orderIndex}")
+            FuturisticGlassCard(
+                cornerRadius = 18.dp,
+                contentPadding = 14.dp,
+                modifier = Modifier.testTag("scene_card_${scene.orderIndex}")
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -586,8 +742,9 @@ fun StoryboardTabContent(
                         )
                     }
 
-                    // Transition & Camera Motion Pill Bar
+                    // Transition, Camera Motion & Cinematic Editing Effect Pill Bar
                     Spacer(Modifier.height(6.dp))
+                    val activeFx = scene.editingEffect()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -600,16 +757,26 @@ fun StoryboardTabContent(
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "${scene.transitionMode().displayName} • ${scene.cameraMotion().displayName}",
+                            text = buildString {
+                                append("${scene.transitionMode().displayName} • ${scene.cameraMotion().displayName}")
+                                if (activeFx != EditingEffect.NONE) {
+                                    append(" • FX: ${activeFx.displayName}")
+                                }
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
                             onClick = { transitionEditScene = scene },
-                            enabled = !isBusy
+                            enabled = !isBusy,
+                            modifier = Modifier.testTag("scene_motion_fx_button_${scene.orderIndex}")
                         ) {
-                            Text("Motion", maxLines = 1, softWrap = false)
+                            Icon(Icons.Filled.AutoFixHigh, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Motion & FX", maxLines = 1, softWrap = false)
                         }
                     }
 
@@ -761,21 +928,38 @@ fun StoryboardTabContent(
                                 .testTag("revise_scene_button_${scene.orderIndex}")
                         ) {
                             Icon(Icons.Filled.Edit, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Revise Frame", maxLines = 1, softWrap = false)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Revise", maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = { onOpenGeminiStudioForScene(idx) },
+                            enabled = !isBusy,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("open_gemini_scene_shortcut_${scene.orderIndex}")
+                        ) {
+                            Icon(
+                                Icons.Filled.AutoAwesome,
+                                null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Gemini", maxLines = 1, softWrap = false)
                         }
                         Button(
                             onClick = { onRegenerateVisual(scene) },
                             enabled = !isBusy,
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
-                                .weight(1f)
+                                .weight(1.1f)
                                 .testTag("regen_visual_button_${scene.orderIndex}")
                         ) {
                             Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text(
-                                text = if (imageFile == null) "Generate AI" else "Regenerate AI",
+                                text = if (imageFile == null) "Generate" else "Regen AI",
                                 maxLines = 1,
                                 softWrap = false
                             )
@@ -784,7 +968,6 @@ fun StoryboardTabContent(
                 }
             }
         }
-    }
 
     editingScene?.let { scene ->
         SceneRevisionDialog(
@@ -802,11 +985,11 @@ fun StoryboardTabContent(
     }
 
     transitionEditScene?.let { scene ->
-        TransitionMotionDialog(
+        TransitionMotionEffectDialog(
             scene = scene,
             onDismiss = { transitionEditScene = null },
-            onSave = { transition, motion ->
-                onUpdateTransitionAndMotion(scene, transition, motion)
+            onSave = { transition, motion, effect ->
+                onUpdateTransitionMotionEffect(scene, transition, motion, effect)
                 transitionEditScene = null
             }
         )
@@ -836,22 +1019,37 @@ fun StoryboardTabContent(
 }
 
 @Composable
-private fun TransitionMotionDialog(
+private fun TransitionMotionEffectDialog(
     scene: DocumentaryScene,
     onDismiss: () -> Unit,
-    onSave: (TransitionMode, CameraMotion) -> Unit
+    onSave: (TransitionMode, CameraMotion, EditingEffect) -> Unit
 ) {
     var selectedTransition by remember(scene.id) { mutableStateOf(scene.transitionMode()) }
     var selectedMotion by remember(scene.id) { mutableStateOf(scene.cameraMotion()) }
+    var selectedEffect by remember(scene.id) { mutableStateOf(scene.editingEffect()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Smooth Transition & Camera") },
+        title = { Text("Transition, Camera & Editing FX") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Text(
+                    "Cinematic Editing Effect (Live & MP4 Export)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                EditingEffect.entries.forEach { fx ->
+                    FilterChip(
+                        selected = selectedEffect == fx,
+                        onClick = { selectedEffect = fx },
+                        label = { Text("${fx.displayName} — ${fx.description}") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
                 Text("Transition into Next Frame", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 TransitionMode.entries.forEach { mode ->
                     FilterChip(
@@ -874,7 +1072,7 @@ private fun TransitionMotionDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(selectedTransition, selectedMotion) }) {
+            Button(onClick = { onSave(selectedTransition, selectedMotion, selectedEffect) }) {
                 Text("Apply")
             }
         },
@@ -983,7 +1181,7 @@ fun ResearchSourcesTabContent(project: DocumentaryProject) {
         modifier = Modifier.fillMaxSize()
     ) {
         item {
-            InfoBlockCard(title = "Verified Research Synthesis", icon = Icons.Filled.MenuBook) {
+            InfoBlockCard(title = "Verified Research Synthesis", icon = Icons.AutoMirrored.Filled.MenuBook) {
                 Text(
                     text = project.researchSummary.ifBlank { "No research summary recorded." },
                     style = MaterialTheme.typography.bodyMedium
@@ -1072,7 +1270,7 @@ fun ResearchSourcesTabContent(project: DocumentaryProject) {
         }
 
         item {
-            InfoBlockCard(title = "Citations & Bibliography (${sources.size})", icon = Icons.Filled.MenuBook) {
+            InfoBlockCard(title = "Citations & Bibliography (${sources.size})", icon = Icons.AutoMirrored.Filled.MenuBook) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     sources.forEachIndexed { idx, src ->
                         Surface(
@@ -1216,22 +1414,17 @@ private fun InfoBlockCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     content: @Composable () -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+    FuturisticGlassCard(
+        cornerRadius = 18.dp,
+        contentPadding = 15.dp
     ) {
-        Column(modifier = Modifier.padding(15.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(title, style = MaterialTheme.typography.titleMedium)
-            }
-            Spacer(Modifier.height(10.dp))
-            content()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(title, style = MaterialTheme.typography.titleMedium)
         }
+        Spacer(Modifier.height(10.dp))
+        content()
     }
 }
 
